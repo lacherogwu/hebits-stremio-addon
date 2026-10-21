@@ -14,7 +14,7 @@ import type { CookiePageReq, CookiePageRes } from './cookie-page';
 import { handleCookiePage } from './cookie-page';
 import { CoverCache } from './covers';
 import { makeGrabber, UserError } from './grab';
-import { createHealthTracker } from './health';
+import { createHealthTracker, FAILURE_HINT, type HebitsFailure } from './health';
 import { makeHebits } from './hebits';
 import { HomeLibrary } from './home';
 import { parseHebitsId } from './library';
@@ -249,8 +249,13 @@ app.all('*', async (c) => {
 
     // The search-failure `⚠️` stream's url (see streamsFor in addon.ts): tapping it used
     // to hit no route at all (a bare JSON 404). Give it a readable message instead,
-    // through the same UserError path every other play failure already uses.
-    if (route === 'play/error/0/0') throw new UserError('Hebits search failed - check the Hebits login cookie (it may have expired).');
+    // through the same UserError path every other play failure already uses. It gives the
+    // hint for the CURRENT failure kind: a fixed "check the cookie" here contradicted the
+    // stream's own text during an outage.
+    if (route === 'play/error/0/0') {
+      const state = health.hebitsLogin;
+      throw new UserError(`Hebits search failed - ${state in FAILURE_HINT ? FAILURE_HINT[state as HebitsFailure] : 'see the warning text in the stream list.'}`);
+    }
 
     m = route.match(/^play\/(\d+)\/(\d+)\/(\d+)$/);
     if (m) {

@@ -1,7 +1,7 @@
 // A page for pasting a fresh Hebits cookie. A candidate client verifies the login through
 // hebits-client's checkLogin() before the cookie is saved, so a bad paste is rejected rather
 // than silently stored, and never replaces a working cookie.
-import type { Health } from './health';
+import { FAILURE_HINT, failureKind, type Health } from './health';
 
 const HTML_ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
 const esc = (x: unknown): string => String(x).replace(/[&<>"]/g, (c) => HTML_ESCAPES[c] ?? c);
@@ -22,6 +22,7 @@ button{margin-top:12px;padding:10px 18px;border:0;border-radius:8px;background:v
 </style></head><body><main>
 <h1>Update the Hebits login</h1>
 <p>Status: <b>${esc(health.hebitsLogin)}</b>${health.error ? ` — ${esc(health.error)}` : ''}</p>
+${health.hebitsLogin in FAILURE_HINT ? `<p>${esc(FAILURE_HINT[health.hebitsLogin as keyof typeof FAILURE_HINT])}</p>` : ''}
 ${message ? `<p class="msg ${ok ? 'ok' : 'bad'}">${esc(message)}</p>` : ''}
 <div class="card"><ol>
 <li>On a computer, log in to hebits.net in Chrome.</li>
@@ -61,7 +62,7 @@ export interface CookiePageDeps {
   // Flips `health.hebitsLogin` to 'ok' the moment a save succeeds, so the page's own status
   // line is never stale for the operator who just fixed it. Without this, health only
   // catches up on the next scheduled search.
-  noteLogin: (ok: boolean, err?: string) => void;
+  noteLogin: (ok: boolean, err?: unknown) => void;
 }
 
 export async function handleCookiePage(
@@ -96,6 +97,11 @@ export async function handleCookiePage(
   } catch (e) {
     const message = (e as Error).message;
     log(`cookie update: ${message}`);
+    // An outage is not a verdict on the cookie: the check never reached a page that could
+    // say whether it works. Say so, or a good cookie reads as rejected.
+    if (failureKind(e) === 'down') {
+      return send(503, page(`Hebits could not be reached, so the cookie could not be tested and was not saved. Try again once Hebits is back. (${message})`, false));
+    }
     return send(400, page(message, false));
   }
 }

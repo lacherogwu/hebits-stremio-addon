@@ -8402,8 +8402,14 @@ var HebitsError = class extends Error {
 var LoginExpiredError = class extends HebitsError {};
 /** The tracker asked us to slow down. */
 var RateLimitedError = class extends HebitsError {};
-/** The API answered, but not in a shape we accept: a non-success status, or a response
-*  that failed schema validation. A schema failure here means the tracker changed. */
+/** The tracker did not answer: a server error (5xx) or 408 that outlasted the retries, a
+*  timeout, or a network failure. Hebits is down or in maintenance. This says nothing
+*  about the cookie — the request never got far enough to test it — so a fresh cookie
+*  will not fix it; waiting will. */
+var UnavailableError = class extends HebitsError {};
+/** The API answered, but not in a shape we accept: a non-success status that is neither a
+*  login redirect, a rate limit nor an outage, or a response that failed schema
+*  validation. A schema failure here means the tracker changed. */
 var ApiError = class extends HebitsError {};
 /** A .torrent download returned something that is not bencode — Hebits serves an HTML
 *  page when it refuses a download. */
@@ -8656,13 +8662,17 @@ function createTransport(opts) {
 			assertNotLoginPage(res.url, sniff(body));
 			return body;
 		} catch (e) {
+			const where = path || "/";
 			if (e instanceof HTTPError) {
 				const { status, headers } = e.response;
 				if (status === 429) throw new RateLimitedError("Hebits asked us to slow down", { cause: e });
 				if (status >= 300 && status < 400 && /login\.php/.test(headers.get("location") ?? "")) throw new LoginExpiredError("Hebits redirected to login — the cookie has expired", { cause: e });
 				if (RETRYABLE_STATUS.has(status) && retriesLeft > 0) return request(path, sp, responseType, retriesLeft - 1);
-				throw new ApiError(`Hebits returned HTTP ${status} for ${path}`, { cause: e });
+				if (status === 408 || status >= 500) throw new UnavailableError(`Hebits is unavailable: HTTP ${status} for ${where}`, { cause: e });
+				throw new ApiError(`Hebits returned HTTP ${status} for ${where}`, { cause: e });
 			}
+			if (e instanceof TimeoutError) throw new UnavailableError(`Hebits did not answer within ${timeoutMs / 1e3}s for ${where}`, { cause: e });
+			if (e instanceof NetworkError) throw new UnavailableError(`Hebits could not be reached for ${where}: ${e.cause?.message ?? e.message}`, { cause: e });
 			throw e;
 		}
 	}
@@ -10551,6 +10561,67 @@ var Hono = class extends Hono$1 {
 	}
 };
 //#endregion
+//#region src/health.ts
+/** What a failed call says about the cookie. hebits-client throws LoginExpiredError for a
+*  dead cookie and for nothing else, and UnavailableError when the tracker did not answer at
+*  all - an outage or a maintenance page, where the cookie was never tested. Everything else
+*  (a changed API, a bug here) is 'failing', which claims nothing about the cookie. */
+function failureKind(err) {
+	if (err instanceof LoginExpiredError) return "expired";
+	if (err instanceof UnavailableError) return "down";
+	return "failing";
+}
+/** The one line telling the owner what to do about a failure. Only 'expired' sends them to
+*  /cookie: during an outage, a paste would replace a cookie that is working fine. */
+const FAILURE_HINT = {
+	expired: "The Hebits login expired - paste a fresh cookie at the addon's /cookie page.",
+	down: "Hebits is down or unreachable (maintenance, or a network problem). The cookie is not the problem - don't replace it; searches resume on their own.",
+	failing: "Hebits answered, but not as expected. A new cookie won't fix this - check the addon log."
+};
+const ALERT = {
+	expired: {
+		kind: "login",
+		title: "Hebits login expired"
+	},
+	down: {
+		kind: "hebits-down",
+		title: "Hebits is down or unreachable"
+	},
+	failing: {
+		kind: "hebits-failing",
+		title: "Hebits searches are failing"
+	}
+};
+function createHealthTracker(notifier, log) {
+	const health = {
+		hebitsLogin: "unknown",
+		checkedAt: null,
+		error: null
+	};
+	function noteLogin(ok, err) {
+		const was = health.hebitsLogin;
+		const kind = ok ? null : failureKind(err);
+		const message = ok ? null : err instanceof Error ? err.message : err === void 0 ? null : String(err);
+		Object.assign(health, {
+			hebitsLogin: kind ?? "ok",
+			checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+			error: message
+		});
+		if (was === health.hebitsLogin) return;
+		if (kind) {
+			log(`hebits ${kind}: ${message}`);
+			notifier.send(ALERT[kind].kind, ALERT[kind].title, `${FAILURE_HINT[kind]} (${message})`);
+		} else if (was !== "unknown") {
+			for (const { kind: k } of Object.values(ALERT)) notifier.reset(k);
+			notifier.send("login-ok", "Hebits searches are working again", "Searching resumed.", { force: true });
+		}
+	}
+	return {
+		health,
+		noteLogin
+	};
+}
+//#endregion
 //#region src/config.ts
 const HOME = homedir();
 const CONFIG_DIR = process.env.HEBITS_ADDON_DIR || join(HOME, ".config", "hebits-stremio-addon");
@@ -12032,9 +12103,9 @@ function makeAddon({ cfg, store, hebits, qbit, home, covers, daily, version, log
 	}
 	function searchFailed(type, id, err) {
 		const message = err instanceof Error ? err.message : String(err);
-		noteLogin(false, `Hebits search: ${message}`);
+		noteLogin(false, err);
 		log(`search ${type} ${id}: ${message}`);
-		return message;
+		return `${message}\n${FAILURE_HINT[failureKind(err)]}`;
 	}
 	async function streamsFor({ type, items, season, episode, searchError, baseUrl, query }) {
 		const local = await localStatus(items.map((it) => it.hebitsId), items);
@@ -12060,7 +12131,7 @@ function makeAddon({ cfg, store, hebits, qbit, home, covers, daily, version, log
 		});
 		if (searchError) streams.push({
 			name: "🏠 Hebits\n⚠️",
-			description: `Hebits search failed: ${searchError}\nCheck the Hebits login cookie (it may have expired).`,
+			description: `Hebits search failed: ${searchError}`,
 			url: `${baseUrl}/play/error/0/0`
 		});
 		return streams;
@@ -12305,6 +12376,7 @@ button{margin-top:12px;padding:10px 18px;border:0;border-radius:8px;background:v
 </style></head><body><main>
 <h1>Update the Hebits login</h1>
 <p>Status: <b>${esc(health.hebitsLogin)}</b>${health.error ? ` — ${esc(health.error)}` : ""}</p>
+${health.hebitsLogin in FAILURE_HINT ? `<p>${esc(FAILURE_HINT[health.hebitsLogin])}</p>` : ""}
 ${message ? `<p class="msg ${ok ? "ok" : "bad"}">${esc(message)}</p>` : ""}
 <div class="card"><ol>
 <li>On a computer, log in to hebits.net in Chrome.</li>
@@ -12341,6 +12413,7 @@ async function handleCookiePage(req, res, { health, log, hebits, writeCookie, no
 	} catch (e) {
 		const message = e.message;
 		log(`cookie update: ${message}`);
+		if (failureKind(e) === "down") return send(503, page(`Hebits could not be reached, so the cookie could not be tested and was not saved. Try again once Hebits is back. (${message})`, false));
 		return send(400, page(message, false));
 	}
 }
@@ -12364,35 +12437,6 @@ var CoverCache = class {
 		return this.#map.get(id);
 	}
 };
-//#endregion
-//#region src/health.ts
-function createHealthTracker(notifier, log) {
-	const health = {
-		hebitsLogin: "unknown",
-		checkedAt: null,
-		error: null
-	};
-	function noteLogin(ok, err) {
-		const was = health.hebitsLogin;
-		Object.assign(health, {
-			hebitsLogin: ok ? "ok" : "failing",
-			checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
-			error: ok ? null : err ?? null
-		});
-		if (was === health.hebitsLogin) return;
-		if (!ok) {
-			log(`hebits search failing: ${err}`);
-			notifier.send("login", "Hebits searches are failing", `Usually an expired login - paste a fresh cookie at the addon's /cookie page. (${err})`);
-		} else if (was === "failing") {
-			notifier.reset("login");
-			notifier.send("login-ok", "Hebits searches are working again", "Searching resumed.", { force: true });
-		}
-	}
-	return {
-		health,
-		noteLogin
-	};
-}
 //#endregion
 //#region src/home.ts
 const HEBITS = /hebits\.net/i;
@@ -12976,7 +13020,10 @@ app.all("*", async (c) => {
 			await player.handlePlayLocal(incoming, outgoing, hash.toLowerCase(), s, e);
 			return RESPONSE_ALREADY_SENT;
 		}
-		if (route === "play/error/0/0") throw new UserError("Hebits search failed - check the Hebits login cookie (it may have expired).");
+		if (route === "play/error/0/0") {
+			const state = health.hebitsLogin;
+			throw new UserError(`Hebits search failed - ${state in FAILURE_HINT ? FAILURE_HINT[state] : "see the warning text in the stream list."}`);
+		}
 		m = route.match(/^play\/(\d+)\/(\d+)\/(\d+)$/);
 		if (m) {
 			const [, hebitsId, s, e] = m;

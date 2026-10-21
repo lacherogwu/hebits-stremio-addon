@@ -1,6 +1,7 @@
 // Everything Stremio asks for: manifest, catalogs, metas, streams and posters.
 import type { BrowseOptions, HebitsTorrent } from 'hebits-client';
 import type { CoverCache } from './covers';
+import { FAILURE_HINT, failureKind } from './health';
 import { hebitsKey } from './hebits';
 import type { HomeEntry } from './home';
 import { type IdentityQBit, IdentityResolver, normalizeTitle, type ReleaseItem } from './identity';
@@ -64,7 +65,7 @@ export interface AddonDeps {
   daily: () => Promise<{ used: number; limit: number }>;
   version: string;
   log: (message: string) => void;
-  noteLogin: (ok: boolean, error?: string) => void;
+  noteLogin: (ok: boolean, err?: unknown) => void;
   // Cinemeta and the poster route are the only outbound HTTP this module does. Injected
   // (defaulting to the global) so tests reach no network at all - the same seam
   // identity.ts gives `cinemetaSearch` and `now`.
@@ -297,11 +298,13 @@ export function makeAddon({
     noteLogin(true);
   }
 
+  // Returns the stream list's warning text: the error, then what to do about it - which
+  // depends on why it failed, so an outage never reads as a dead cookie.
   function searchFailed(type: MediaType, id: string, err: unknown): string {
     const message = err instanceof Error ? err.message : String(err);
-    noteLogin(false, `Hebits search: ${message}`);
+    noteLogin(false, err);
     log(`search ${type} ${id}: ${message}`);
-    return message;
+    return `${message}\n${FAILURE_HINT[failureKind(err)]}`;
   }
 
   interface StreamsForInput {
@@ -343,7 +346,7 @@ export function makeAddon({
     if (searchError) {
       streams.push({
         name: '🏠 Hebits\n⚠️',
-        description: `Hebits search failed: ${searchError}\nCheck the Hebits login cookie (it may have expired).`,
+        description: `Hebits search failed: ${searchError}`,
         url: `${baseUrl}/play/error/0/0`,
       });
     }

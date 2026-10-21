@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
-import { createHealthTracker } from '../src/health';
+import { LoginExpiredError, UnavailableError } from 'hebits-client';
+import { createHealthTracker, failureKind } from '../src/health';
 import type { Notifier } from '../src/notify';
 
 interface SentCall {
@@ -36,27 +37,37 @@ test('cold start: unknown -> ok updates health but sends no notification', () =>
   expect(notifier.resets).toEqual([]);
 });
 
-test('ok -> failing sends a login alert', () => {
-  const notifier = fakeNotifier();
-  const logs: string[] = [];
-  const { health, noteLogin } = createHealthTracker(notifier, (m) => logs.push(m));
+const DOWN = new UnavailableError('Hebits is unavailable: HTTP 503 for ajax.php');
+const EXPIRED = new LoginExpiredError('Hebits redirected to login — the cookie has expired');
+const OTHER = new Error('ajax.php?action=browse: response.results is missing');
 
-  noteLogin(true); // reach 'ok' silently first
-  noteLogin(false, 'hebits search: HTTP 500');
-  expect(health.hebitsLogin).toBe('failing');
-  expect(health.error).toBe('hebits search: HTTP 500');
-  expect(notifier.sent.map((s) => s.kind)).toEqual(['login']);
+test('the error class decides the state: dead cookie, outage, or anything else', () => {
+  expect(failureKind(EXPIRED)).toBe('expired');
+  expect(failureKind(DOWN)).toBe('down');
+  expect(failureKind(OTHER)).toBe('failing');
+  expect(failureKind('a string')).toBe('failing');
 });
 
-test('failing -> ok sends login-ok and resets the login throttle', () => {
+test('ok -> expired sends the login alert', () => {
   const notifier = fakeNotifier();
   const { health, noteLogin } = createHealthTracker(notifier, () => {});
 
-  noteLogin(false, 'boom'); // reach 'failing' first
+  noteLogin(true); // reach 'ok' silently first
+  noteLogin(false, EXPIRED);
+  expect(health.hebitsLogin).toBe('expired');
+  expect(health.error).toBe(EXPIRED.message);
+  expect(notifier.sent.map((s) => s.kind)).toEqual(['login']);
+});
+
+test('expired -> ok sends login-ok and resets every failure throttle', () => {
+  const notifier = fakeNotifier();
+  const { health, noteLogin } = createHealthTracker(notifier, () => {});
+
+  noteLogin(false, EXPIRED);
   noteLogin(true);
   expect(health.hebitsLogin).toBe('ok');
   expect(health.error).toBeNull();
-  expect(notifier.resets).toEqual(['login']);
+  expect(notifier.resets).toEqual(['login', 'hebits-down', 'hebits-failing']);
   expect(notifier.sent.map((s) => s.kind)).toEqual(['login', 'login-ok']);
 });
 
@@ -70,14 +81,26 @@ test('a repeated success while already ok sends nothing', () => {
   expect(notifier.sent).toEqual([]);
 });
 
-test('a repeated failure while already failing does not re-fire', () => {
+test('a repeated failure of the same kind does not re-fire', () => {
   const notifier = fakeNotifier();
   const { health, noteLogin } = createHealthTracker(notifier, () => {});
 
-  noteLogin(false, 'boom');
-  noteLogin(false, 'boom again');
-  expect(health.hebitsLogin).toBe('failing');
-  expect(notifier.sent.map((s) => s.kind)).toEqual(['login']);
+  noteLogin(false, DOWN);
+  noteLogin(false, DOWN);
+  expect(health.hebitsLogin).toBe('down');
+  expect(notifier.sent.map((s) => s.kind)).toEqual(['hebits-down']);
+});
+
+// An outage that ends with the cookie dead must still say so: the second failure is a
+// different kind under a different throttle key, so the outage cannot swallow it.
+test('down -> expired still sends the login alert', () => {
+  const notifier = fakeNotifier();
+  const { health, noteLogin } = createHealthTracker(notifier, () => {});
+
+  noteLogin(false, DOWN);
+  noteLogin(false, EXPIRED);
+  expect(health.hebitsLogin).toBe('expired');
+  expect(notifier.sent.map((s) => s.kind)).toEqual(['hebits-down', 'login']);
 });
 
 // Pin: `login-ok` uses `force: true` so it fires immediately even though `noteLogin(false, ...)`
@@ -87,36 +110,61 @@ test('the recovery alert is forced, bypassing any throttle', () => {
   const notifier = fakeNotifier();
   const { noteLogin } = createHealthTracker(notifier, () => {});
 
-  noteLogin(false, 'boom');
+  noteLogin(false, DOWN);
   noteLogin(true);
   const recovery = notifier.sent.find((s) => s.kind === 'login-ok');
   expect(recovery?.opts?.force).toBe(true);
 });
 
-// The alert body is the owner's only signal that the addon has gone blind, and it has been
-// rewritten twice. Pin what must hold: it fires on the transition, it names a recovery that
-// exists (/cookie - the page that installs the cookie; there is no other way to install
-// one), it carries the underlying error, and it never embeds a credential. It must also not
-// assert the cookie expired: noteLogin(false) is called for ANY search failure, so the text
-// says searches are failing and offers /cookie as the likely fix.
+// The alert body is the owner's only signal that the addon has gone blind. 2026-10-21:
+// Hebits went into maintenance (HTTP 503), and the alert - then one text for every failure -
+// told the owner to paste a fresh cookie. Pin what must hold for each kind: it carries the
+// underlying error, it never embeds a credential, and ONLY a dead cookie points at /cookie.
 test('the login alert names /cookie, carries the error, and leaks no credential', () => {
   const notifier = fakeNotifier();
   const { noteLogin } = createHealthTracker(notifier, () => {});
 
   noteLogin(true); // reach 'ok' silently so the next call is a real transition
-  noteLogin(false, 'Hebits search: HTTP 502');
+  noteLogin(false, EXPIRED);
 
   expect(notifier.sent).toHaveLength(1);
   const alert = notifier.sent[0];
   expect(alert?.kind).toBe('login'); // persisted throttle key - renaming it resets the throttle
+  expect(alert?.title).toBe('Hebits login expired');
   expect(alert?.message).toContain('/cookie');
-  expect(alert?.message).toContain('HTTP 502');
+  expect(alert?.message).toContain('the cookie has expired');
 
   // Nothing cookie-shaped may appear. health.ts never receives the cookie, and this is what
   // stops a later "include the cookie so we can debug it" from shipping.
   const text = `${alert?.title} ${alert?.message}`;
   expect(text).not.toMatch(/PHPSESSID|session=/i);
+});
 
-  // It must not claim the login expired - it only knows the search failed.
+test('the outage alert says Hebits is down, carries the status, and does not ask for a cookie', () => {
+  const notifier = fakeNotifier();
+  const { noteLogin } = createHealthTracker(notifier, () => {});
+
+  noteLogin(true);
+  noteLogin(false, DOWN);
+
+  const alert = notifier.sent[0];
+  expect(alert?.kind).toBe('hebits-down');
+  expect(alert?.title).toBe('Hebits is down or unreachable');
+  expect(alert?.message).toContain('HTTP 503');
+  expect(alert?.message).not.toContain('/cookie');
+});
+
+test('any other failure alerts without claiming a dead cookie or an outage', () => {
+  const notifier = fakeNotifier();
+  const { noteLogin } = createHealthTracker(notifier, () => {});
+
+  noteLogin(true);
+  noteLogin(false, OTHER);
+
+  const alert = notifier.sent[0];
+  expect(alert?.kind).toBe('hebits-failing');
   expect(alert?.title).toBe('Hebits searches are failing');
+  expect(alert?.message).toContain('response.results is missing');
+  expect(alert?.message).not.toContain('/cookie');
+  expect(alert?.message).not.toMatch(/is down/);
 });

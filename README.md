@@ -290,8 +290,18 @@ A saved cookie **takes effect on the very next request — there is no restart.*
 read from the file at call time rather than captured at startup, so fixing an expired login
 is one paste and nothing else.
 
-When the cookie does expire, searches fail, a warning entry appears in the stream list, an
-alert fires if `notify` is configured, and `/status` reports `health.hebitsLogin: "failing"`.
+When a search fails, a warning entry appears in the stream list, an alert fires if `notify`
+is configured, and `/status` reports why in `health.hebitsLogin`. Only one of the three causes
+is the cookie, and only that one asks for a paste:
+
+| `hebitsLogin` | Cause | What to do |
+|---|---|---|
+| `expired` | Hebits answered with its login page: the cookie is dead | Paste a fresh one at `/cookie` |
+| `down` | Hebits did not answer — a 5xx (a maintenance page is a 503), a timeout, a network failure | Nothing. The cookie was never tested, and searches resume on their own |
+| `failing` | Anything else: Hebits answered in a shape the addon does not accept, or a bug here | Read the log; a new cookie won't help |
+
+A paste made while Hebits is down cannot be tested, so it is not saved, and the page says so
+rather than calling the cookie bad.
 
 The cookie is a credential: it is never logged, never rendered back into a page, and the file
 it lives in is git-ignored.
@@ -317,8 +327,10 @@ one mechanism cover Home Assistant, ntfy, Discord, Telegram, Slack, Gotify and P
 they are all "POST to a URL" and differ only in body shape. Ready-made configs for several of
 them are in `examples/notify/`.
 
-The addon sends an alert when the Hebits login stops working, and again once it recovers.
-Repeats of the same alert kind are suppressed for six hours.
+The addon sends an alert when Hebits searches start failing, and again once they recover. The
+alert's `kind` says why: `login` (the cookie expired), `hebits-down` (Hebits is not
+answering) or `hebits-failing` (anything else); recovery is `login-ok`. Repeats of the same
+alert kind are suppressed for six hours.
 
 ## Tags
 

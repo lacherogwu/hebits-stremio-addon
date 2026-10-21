@@ -1,4 +1,4 @@
-import type { BrowseOptions, HebitsTorrent } from 'hebits-client';
+import { type BrowseOptions, type HebitsTorrent, LoginExpiredError, UnavailableError } from 'hebits-client';
 import { expect, test } from 'vitest';
 import { type AddonDeps, type AddonHome, type AddonQBit, type AddonStore, makeAddon, type PosterResponse } from '../src/addon';
 import { CoverCache } from '../src/covers';
@@ -185,7 +185,7 @@ function harness({
       logs.push(message);
     },
     noteLogin(ok, error) {
-      logins.push({ ok, error });
+      logins.push({ ok, error: error instanceof Error ? error.message : (error as string | undefined) });
     },
     ...(now && { now }),
     async fetchImpl(input) {
@@ -286,7 +286,41 @@ test('a title already at home survives a failed search, with a readable notice r
 
   expect(streams.map((s) => s.url)).toEqual([`${BASE}/play/999/1/2?imdb=tt123&type=series`, `${BASE}/play/error/0/0`]);
   expect(at(streams, 1).description).toContain('login expired');
-  expect(logins).toEqual([{ ok: false, error: 'Hebits search: login expired' }]);
+  expect(logins).toEqual([{ ok: false, error: 'login expired' }]);
+});
+
+// The notice row is the first thing the owner reads when search breaks, and it used to say
+// "check the cookie" for every failure - so a Hebits maintenance window (HTTP 503) sent them
+// to replace a cookie that was working. Only a dead cookie may point at /cookie. The three
+// cases are each other's controls: the same row, three causes, three different instructions.
+const noticeFor = async (err: Error): Promise<string> => {
+  const { addon } = harness({
+    tracker: () => {
+      throw err;
+    },
+  });
+  const streams = await addon.handleStream('series', 'tt123:1:2', BASE);
+  return at(streams, streams.length - 1).description ?? '';
+};
+
+test('an outage notice says Hebits is down and does not send the owner to /cookie', async () => {
+  const text = await noticeFor(new UnavailableError('Hebits is unavailable: HTTP 503 for ajax.php'));
+  expect(text).toContain('HTTP 503');
+  expect(text).toContain('Hebits is down');
+  expect(text).not.toContain('/cookie');
+});
+
+test('a dead-cookie notice sends the owner to /cookie', async () => {
+  const text = await noticeFor(new LoginExpiredError('Hebits redirected to login — the cookie has expired'));
+  expect(text).toContain('/cookie');
+  expect(text).not.toContain('Hebits is down');
+});
+
+test('any other failure claims neither a dead cookie nor an outage', async () => {
+  const text = await noticeFor(new Error('ajax.php?action=browse: response.results is missing'));
+  expect(text).toContain('response.results is missing');
+  expect(text).not.toContain('/cookie');
+  expect(text).not.toContain('Hebits is down');
 });
 
 test('a malformed or non-IMDb stream id is an empty list, not a throw or a search', async () => {
@@ -390,7 +424,7 @@ test('a tracker failure during a find card is an alert and a 404, not an unhandl
   await expect(addon.handleFindMeta('series', { name: 'Show Name' }, BASE)).resolves.toBeNull();
   // The post-state that matters: the alert path ran. Without it the health tracker never
   // hears about the failure, so /status still reads "ok" and no notification is sent.
-  expect(logins).toEqual([{ ok: false, error: 'Hebits search: login expired' }]);
+  expect(logins).toEqual([{ ok: false, error: 'login expired' }]);
 });
 
 // The positive control: a card whose tracker calls succeed is still built, so the catch

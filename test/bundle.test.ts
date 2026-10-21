@@ -222,7 +222,17 @@ describe('the built bundle (dist/server.mjs)', () => {
   // and gets a 200 with no streams *without* the route needing a home-library entry or any
   // network call - handleStream's own `/^tt\d+$/` check returns `[]` before ever calling
   // browse(). If the route regex is broken, this 200 becomes a 404 too.
-  test('a malformed % in a stream id 404s, not a 200 with no streams', async () => {
+// The ⚠️ stream's url. It said "check the Hebits login cookie" whatever the failure was, so
+  // during a Hebits outage it contradicted the stream text it sits under. It now follows the
+  // current failure kind; on a fresh start there is none yet, and it must not guess the cookie.
+  test('the search-failure route answers in the bundle without blaming the cookie', async () => {
+    const res = await rawGet(port, `/${token}/play/error/0/0`);
+    expect(res.status).toBe(409);
+    expect(res.body).toContain('Hebits search failed');
+    expect(res.body).not.toMatch(/cookie/i);
+  });
+
+    test('a malformed % in a stream id 404s, not a 200 with no streams', async () => {
     const res = await rawGet(port, `/${token}/stream/movie/tt%zz.json`);
     expect(res.status).toBe(404);
   });
