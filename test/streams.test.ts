@@ -111,3 +111,11 @@ test('pinned library items skip name-based episode matching', () => {
   const [s] = buildStreams({ ...base, local, items, type: 'series', season: 1, episode: 2 });
   expect(s?.description).toMatch(/Ready at home/);
 });
+
+test('HTTPS streams are offered for native web playback while HTTP streams retain the engine hint', () => {
+  const input = { ...base, items: [item('1', 'M.1080p.WEB-DL')], type: 'movie' };
+  expect(buildStreams({ ...input, playUrl: (id) => `https://example.com/hebits/token/play/${id}` })[0]?.behaviorHints.notWebReady).toBe(
+    false,
+  );
+  expect(buildStreams({ ...input, playUrl: (id) => `http://example.com/play/${id}` })[0]?.behaviorHints.notWebReady).toBe(true);
+});

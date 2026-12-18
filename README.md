@@ -135,6 +135,10 @@ Then paste a Hebits cookie at `http://<host>:18700/<token>/cookie` — until you
 runs but every search comes back empty. See
 [The Hebits login cookie](#the-hebits-login-cookie).
 
+## Reverse proxy and Stremio Web
+
+Set `HEBITS_PUBLIC_URL=https://your-domain.example/hebits` to the public HTTPS base URL (without the token), and `HEBITS_BIND_ADDRESS=127.0.0.1` to listen locally. Configure the reverse proxy to strip `/hebits` before forwarding. Install the addon using `https://your-domain.example/hebits/<token>/manifest.json`. Generated playback URLs use that public address. HTTPS links can be played directly when the browser supports the media container and codecs; HTTP installs retain the streaming-engine hint. Exclude token-bearing URLs from proxy access logs and disable shared caching.
+
 ## Running it as a service
 
 Copy `dist/server.mjs` wherever you keep it and start it under whatever supervisor you

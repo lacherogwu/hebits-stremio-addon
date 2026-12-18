@@ -65,6 +65,8 @@ test('serves a completed range from a downloading torrent', async () => {
   expect(r.status).toBe(206);
   expect(r.headers.get('content-range')).toBe('bytes 4-35/64');
   expect(r.headers.get('content-type')).toBe('video/x-matroska');
+  expect(r.headers.get('access-control-allow-origin')).toBe('*');
+  expect(r.headers.get('cache-control')).toBe('no-store');
   expect(r.body).toEqual(data.subarray(4, 36));
 });
 
