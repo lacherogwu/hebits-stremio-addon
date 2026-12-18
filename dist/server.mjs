@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
-import { STATUS_CODES, createServer } from "node:http";
+import { STATUS_CODES, ServerResponse, createServer } from "node:http";
 import { Http2ServerRequest, constants } from "node:http2";
 import { Readable } from "node:stream";
 import { homedir } from "node:os";
@@ -171,16 +171,28 @@ const newHeadersFromIncoming = (incoming) => globalThis.Headers === GlobalHeader
 const reValidRequestUrl = /^\/[!#$&-;=?-\[\]_a-z~]*$/;
 const reDotSegment = /\/\.\.?(?:[/?#]|$)/;
 const reValidHost = /^[a-z0-9._-]+(?::(?:[1-5]\d{3,4}|[6-9]\d{3}))?$/;
+const reEncodedDotSegment = /\/(?:%2e(?:\.|%2e)?|\.%2e)(?=[/?#]|$)/i;
+const validateRequestTarget = (target) => {
+	const query = target.indexOf("?");
+	const backslash = target.indexOf("\\");
+	if (backslash !== -1 && (query === -1 || backslash < query)) throw new RequestError("Backslash in request path");
+	const path = query === -1 ? target : target.slice(0, query);
+	if (path.includes("%") && reEncodedDotSegment.test(path)) throw new RequestError("Encoded dot segment in request path");
+};
 const buildUrl = (scheme, host, incomingUrl) => {
 	const url = `${scheme}://${host}${incomingUrl}`;
 	if (!reValidHost.test(host)) {
+		validateRequestTarget(incomingUrl);
 		const urlObj = new URL(url);
-		if (urlObj.hostname.length !== host.length && urlObj.hostname !== (host.includes(":") ? host.replace(/:\d+$/, "") : host).toLowerCase()) throw new RequestError("Invalid host header");
+		if (urlObj.hostname !== (host.includes(":") ? host.replace(/:\d+$/, "") : host).toLowerCase()) throw new RequestError("Invalid host header");
 		return urlObj.href;
 	} else if (incomingUrl.length === 0) return url + "/";
 	else {
 		if (incomingUrl.charCodeAt(0) !== 47) throw new RequestError("Invalid URL");
-		if (!reValidRequestUrl.test(incomingUrl) || reDotSegment.test(incomingUrl)) return new URL(url).href;
+		if (!reValidRequestUrl.test(incomingUrl) || reDotSegment.test(incomingUrl)) {
+			validateRequestTarget(incomingUrl);
+			return new URL(url).href;
+		}
 		return url;
 	}
 };
@@ -189,7 +201,11 @@ const toRequestError = (e) => {
 	return new RequestError(e.message, { cause: e });
 };
 const GlobalRequest = global.Request;
-var Request$1 = class extends GlobalRequest {
+var Request$1 = class Request$1 extends GlobalRequest {
+	static [Symbol.hasInstance](instance) {
+		if (this === Request$1) return instance instanceof GlobalRequest || Function.prototype[Symbol.hasInstance].call(this, instance);
+		return Function.prototype[Symbol.hasInstance].call(this, instance);
+	}
 	constructor(input, options) {
 		if (typeof input === "object" && getRequestCache in input) {
 			const hasReplacementBody = options !== void 0 && "body" in options && options.body != null;
@@ -228,8 +244,8 @@ const readBodyBufferedBeforeDisconnect = (incoming, chunks) => {
 	else if (incomingWithRecovery[bodyBufferedLengthBeforeDisconnectKey] !== void 0 && incoming.readableLength !== incomingWithRecovery[bodyBufferedLengthBeforeDisconnectKey]) result = newBodyUnusableError();
 	else {
 		const bodyChunks = chunks ?? [];
-		const chunk = incoming.read();
-		if (chunk !== null) bodyChunks.push(toBufferChunk(chunk, incoming.readableEncoding));
+		let chunk;
+		while ((chunk = incoming.read()) !== null) bodyChunks.push(toBufferChunk(chunk, incoming.readableEncoding));
 		const buffer = bodyChunks.length === 1 ? bodyChunks[0] : Buffer.concat(bodyChunks);
 		result = buffer;
 		const contentLength = incoming.headers["content-length"];
@@ -302,6 +318,7 @@ const urlKey = Symbol("urlKey");
 const methodKey = Symbol("methodKey");
 const headersKey = Symbol("headersKey");
 const abortControllerKey = Symbol("abortControllerKey");
+const signalControllerKey = Symbol("signalControllerKey");
 const getAbortController = Symbol("getAbortController");
 const abortRequest = Symbol("abortRequest");
 const bodyBufferKey = Symbol("bodyBuffer");
@@ -481,8 +498,10 @@ const requestPrototype = {
 	},
 	[abortRequest](reason) {
 		if (this[abortReasonKey] === void 0) this[abortReasonKey] = reason;
-		const abortController = this[abortControllerKey];
-		if (abortController && !abortController.signal.aborted) abortController.abort(reason);
+		for (const key of [abortControllerKey, signalControllerKey]) {
+			const abortController = this[key];
+			if (abortController && !abortController.signal.aborted) abortController.abort(reason);
+		}
 	},
 	[getAbortController]() {
 		this[abortControllerKey] ||= new AbortController();
@@ -527,12 +546,15 @@ const requestPrototype = {
 	}
 };
 Object.defineProperty(requestPrototype, "signal", { get() {
-	return this[getAbortController]().signal;
+	const abortController = this[signalControllerKey] ||= new AbortController();
+	if (this[abortReasonKey] !== void 0 && !abortController.signal.aborted) abortController.abort(this[abortReasonKey]);
+	return abortController.signal;
 } });
 [
 	"cache",
 	"credentials",
 	"destination",
+	"duplex",
 	"integrity",
 	"mode",
 	"redirect",
@@ -565,6 +587,9 @@ Object.defineProperty(requestPrototype, "blob", { value: function() {
 		return new Response(buf, type ? { headers: { "content-type": type } } : void 0).blob();
 	});
 } });
+Object.defineProperty(requestPrototype, "bytes", { value: function() {
+	return this.arrayBuffer().then((buf) => new Uint8Array(buf));
+} });
 Object.defineProperty(requestPrototype, "json", { value: function() {
 	if (this[bodyConsumedDirectlyKey]) return rejectBodyUnusable();
 	return this.text().then(JSON.parse);
@@ -589,6 +614,7 @@ const newRequest = (incoming, defaultHostname) => {
 	if (incomingUrl[0] !== "/" && (incomingUrl.startsWith("http://") || incomingUrl.startsWith("https://"))) {
 		if (incoming instanceof Http2ServerRequest) throw new RequestError("Absolute URL for :path is not allowed in HTTP/2");
 		try {
+			validateRequestTarget(incomingUrl);
 			req[urlKey] = new URL(incomingUrl).href;
 		} catch (e) {
 			throw new RequestError("Invalid absolute URL", { cause: e });
@@ -618,6 +644,10 @@ const GlobalResponse = global.Response;
 var Response$1 = class Response$1 {
 	#body;
 	#init;
+	static [Symbol.hasInstance](instance) {
+		if (this === Response$1) return instance instanceof GlobalResponse || Function.prototype[Symbol.hasInstance].call(this, instance);
+		return Function.prototype[Symbol.hasInstance].call(this, instance);
+	}
 	[getResponseCache]() {
 		const cache = this[cacheKey];
 		const liveHeaders = cache && cache[2] instanceof Headers ? cache[2] : void 0;
@@ -638,10 +668,10 @@ var Response$1 = class Response$1 {
 				this[getResponseCache]();
 				return;
 			}
-			this.#init = init instanceof Response$1 ? init.#init : init;
+			this.#init = #init in init ? init.#init : init;
 			headers = new Headers(init.headers);
 		} else this.#init = init;
-		if (body == null || typeof body === "string" || typeof body?.getReader !== "undefined" || body instanceof Blob || body instanceof Uint8Array) this[cacheKey] = [
+		if (body == null || typeof body === "string" || typeof body?.getReader !== "undefined" || body instanceof Blob && !body.type || body instanceof Uint8Array) this[cacheKey] = [
 			init?.status || 200,
 			body ?? null,
 			headers || init?.headers
@@ -679,6 +709,7 @@ var Response$1 = class Response$1 {
 [
 	"arrayBuffer",
 	"blob",
+	"bytes",
 	"clone",
 	"formData",
 	"json",
@@ -751,6 +782,11 @@ function writeFromReadableStreamDefaultReader(reader, writable, currentReadPromi
 	const cancel = (error) => {
 		reader.cancel(error).catch(() => {});
 	};
+	const stream = writable.stream;
+	if (writable.destroyed || stream?.closed || stream?.destroyed) {
+		cancel();
+		return reader.closed;
+	}
 	writable.on("close", cancel);
 	writable.on("error", cancel);
 	(currentReadPromise ?? reader.read()).then(flow, handleStreamError);
@@ -768,7 +804,7 @@ function writeFromReadableStreamDefaultReader(reader, writable, currentReadPromi
 		try {
 			if (done) writable.end();
 			else if (!writable.write(value)) writable.once("drain", onDrain);
-			else return reader.read().then(flow, handleStreamError);
+			else reader.read().then(flow, handleStreamError);
 		} catch (e) {
 			handleStreamError(e);
 		}
@@ -776,7 +812,10 @@ function writeFromReadableStreamDefaultReader(reader, writable, currentReadPromi
 }
 function writeFromReadableStream(stream, writable) {
 	if (stream.locked) throw new TypeError("ReadableStream is locked.");
-	else if (writable.destroyed) return;
+	else if (writable.destroyed) {
+		stream.cancel().catch(() => {});
+		return;
+	}
 	return writeFromReadableStreamDefaultReader(stream.getReader(), writable);
 }
 const buildOutgoingHttpHeaders = (headers, defaultContentType) => {
@@ -835,7 +874,7 @@ const makeCloseHandler = (req, incoming, outgoing, needsBodyCleanup) => () => {
 	if (incoming.errored) {
 		recordBodyBufferedBeforeDisconnect(incoming);
 		req[abortRequest](incoming.errored.toString());
-	} else if (!outgoing.writableFinished) {
+	} else if (!outgoing.writableFinished || incoming instanceof Http2ServerRequest && incoming.aborted) {
 		recordBodyBufferedBeforeDisconnect(incoming);
 		req[abortRequest]("Client connection prematurely closed.");
 	}
@@ -857,13 +896,31 @@ const handleResponseError = (e, outgoing) => {
 	if (err.code === "ERR_STREAM_PREMATURE_CLOSE") console.info("The user aborted a request.");
 	else {
 		console.error(e);
-		if (!outgoing.headersSent) outgoing.writeHead(500, { "Content-Type": "text/plain" });
-		outgoing.end(`Error: ${err.message}`);
+		if (!outgoing.headersSent) {
+			if (outgoing instanceof ServerResponse) outgoing._contentLength = null;
+			outgoing.writeHead(500, { "Content-Type": "text/plain" });
+			outgoing.end("Internal Server Error");
+		}
 		outgoing.destroy(err);
 	}
 };
 const flushHeaders = (outgoing) => {
 	if ("flushHeaders" in outgoing && outgoing.writable) outgoing.flushHeaders();
+};
+const trySetContentLength = (outgoing, status, length) => {
+	const http1 = outgoing;
+	if (http1._contentLength === null && http1._hasBody && http1.useChunkedEncodingByDefault && !http1._removedContLen && status >= 200 && status !== 204 && status !== 304 && !outgoing.hasHeader("content-length") && !outgoing.hasHeader("transfer-encoding") && !outgoing.hasHeader("trailer")) {
+		http1._contentLength = length;
+		return true;
+	}
+	return false;
+};
+const writeDefaultHeaders = (outgoing, status, length) => {
+	if (trySetContentLength(outgoing, status, length)) outgoing.writeHead(status, { "Content-Type": defaultContentType });
+	else outgoing.writeHead(status, {
+		"Content-Type": defaultContentType,
+		"Content-Length": length
+	});
 };
 const responseViaCache = async (res, outgoing) => {
 	let [status, body, header] = res[cacheKey];
@@ -872,22 +929,13 @@ const responseViaCache = async (res, outgoing) => {
 			outgoing.writeHead(status);
 			outgoing.end();
 		} else if (typeof body === "string") {
-			outgoing.writeHead(status, {
-				"Content-Type": defaultContentType,
-				"Content-Length": Buffer.byteLength(body)
-			});
+			writeDefaultHeaders(outgoing, status, Buffer.byteLength(body));
 			outgoing.end(body);
 		} else if (body instanceof Uint8Array) {
-			outgoing.writeHead(status, {
-				"Content-Type": defaultContentType,
-				"Content-Length": body.byteLength
-			});
+			writeDefaultHeaders(outgoing, status, body.byteLength);
 			outgoing.end(body);
 		} else if (body instanceof Blob) {
-			outgoing.writeHead(status, {
-				"Content-Type": defaultContentType,
-				"Content-Length": body.size
-			});
+			writeDefaultHeaders(outgoing, status, body.size);
 			outgoing.end(new Uint8Array(await body.arrayBuffer()));
 		} else {
 			outgoing.writeHead(status, { "Content-Type": defaultContentType });
@@ -898,6 +946,8 @@ const responseViaCache = async (res, outgoing) => {
 		return;
 	}
 	let hasContentLength = false;
+	let plainHeaders = false;
+	let canAutoLength = true;
 	if (header instanceof Headers) {
 		hasContentLength = header.has("content-length");
 		header = buildOutgoingHttpHeaders(header, body === null ? void 0 : defaultContentType);
@@ -905,14 +955,25 @@ const responseViaCache = async (res, outgoing) => {
 		const headerObj = new Headers(header);
 		hasContentLength = headerObj.has("content-length");
 		header = buildOutgoingHttpHeaders(headerObj, body === null ? void 0 : defaultContentType);
-	} else for (const key in header) if (key.length === 14 && key.toLowerCase() === "content-length") {
-		hasContentLength = true;
-		break;
+	} else {
+		plainHeaders = true;
+		for (const key in header) {
+			if (key.length === 14 && key.toLowerCase() === "content-length") {
+				hasContentLength = true;
+				break;
+			}
+			if (key.length === 17 && key.toLowerCase() === "transfer-encoding" || key.length === 7 && key.toLowerCase() === "trailer") canAutoLength = false;
+		}
 	}
 	if (!hasContentLength) {
-		if (typeof body === "string") header["Content-Length"] = Buffer.byteLength(body);
-		else if (body instanceof Uint8Array) header["Content-Length"] = body.byteLength;
-		else if (body instanceof Blob) header["Content-Length"] = body.size;
+		let length;
+		if (typeof body === "string") length = Buffer.byteLength(body);
+		else if (body instanceof Uint8Array) length = body.byteLength;
+		else if (body instanceof Blob) length = body.size;
+		if (length !== void 0 && (!plainHeaders || !canAutoLength || !trySetContentLength(outgoing, status, length))) {
+			if (plainHeaders) header = { ...header };
+			header["Content-Length"] = length;
+		}
 	}
 	outgoing.writeHead(status, header);
 	if (body == null) outgoing.end();
@@ -945,10 +1006,7 @@ const responseViaResponseObject = async (res, outgoing, options = {}) => {
 			let maxReadCount = 2;
 			for (let i = 0; i < maxReadCount; i++) {
 				currentReadPromise ||= reader.read();
-				const chunk = await readWithoutBlocking(currentReadPromise).catch((e) => {
-					console.error(e);
-					done = true;
-				});
+				const chunk = await readWithoutBlocking(currentReadPromise);
 				if (!chunk) {
 					if (i === 1) {
 						await new Promise((resolve) => setTimeout(resolve));
@@ -1018,7 +1076,7 @@ const getRequestListener = (fetchCallback, options = {}) => {
 				if (needsBodyCleanup && !incoming.readableEnded) outgoing.once("finish", () => {
 					if (!incoming.readableEnded) drainIncoming(incoming);
 				});
-				return responseViaCache(res, outgoing);
+				return await responseViaCache(res, outgoing);
 			}
 			ensureCloseHandler();
 		} catch (e) {
@@ -1063,21 +1121,29 @@ const appendResponseHeaders = (headers, responseHeaders) => {
 	});
 };
 const rejectUpgradeRequest = (socket, status, responseHeaders) => {
+	if (socket.destroyed) return;
 	const responseLines = ["Connection: close", "Content-Length: 0"];
 	appendResponseHeaders(responseLines, responseHeaders);
 	socket.end(`HTTP/1.1 ${status.toString()} ${STATUS_CODES[status] ?? ""}\r\n${responseLines.join("\r\n")}\r\n\r
-`);
+`, () => socket.destroy());
 };
-const createUpgradeRequest = (request) => {
+const createUpgradeRequest = (request, signal) => {
 	const protocol = request.socket.encrypted ? "https" : "http";
-	const url = new URL(request.url ?? "/", `${protocol}://${request.headers.host ?? "localhost"}`);
-	const headers = new Headers();
-	for (const key in request.headers) {
-		const value = request.headers[key];
-		if (!value) continue;
-		headers.append(key, Array.isArray(value) ? value[0] : value);
+	const incomingUrl = request.url ?? "/";
+	let url;
+	try {
+		if (incomingUrl[0] !== "/" && (incomingUrl.startsWith("http://") || incomingUrl.startsWith("https://"))) {
+			validateRequestTarget(incomingUrl);
+			url = new URL(incomingUrl).href;
+		} else url = buildUrl(protocol, request.headers.host ?? "localhost", incomingUrl);
+	} catch (e) {
+		throw e instanceof RequestError ? e : new RequestError("Invalid URL", { cause: e });
 	}
-	return new Request(url, { headers });
+	const headers = newHeadersFromIncoming(request);
+	return new Request(url, {
+		headers,
+		signal
+	});
 };
 const setupWebSocket = (options) => {
 	const { server, fetchCallback, wss } = options;
@@ -1106,7 +1172,19 @@ const setupWebSocket = (options) => {
 		});
 	};
 	server.on("upgrade", async (request, socket, head) => {
-		if (request.headers.upgrade?.toLowerCase() !== "websocket") return;
+		const ignoreSocketError = () => {};
+		socket.on("error", ignoreSocketError);
+		if (request.headers.upgrade?.toLowerCase() !== "websocket") {
+			if (server.listenerCount("upgrade") === 1) rejectUpgradeRequest(socket, 400);
+			return;
+		}
+		const abortController = new AbortController();
+		let handled = false;
+		const reclaimWaiterOnClose = () => {
+			rejectWaiter(request);
+			if (!handled) abortController.abort();
+		};
+		socket.once("close", reclaimWaiterOnClose);
 		const env = {
 			incoming: request,
 			outgoing: void 0,
@@ -1116,13 +1194,20 @@ const setupWebSocket = (options) => {
 		let status = 400;
 		let responseHeaders;
 		try {
-			const response = await fetchCallback(createUpgradeRequest(request), env);
+			const response = await fetchCallback(createUpgradeRequest(request, abortController.signal), env);
 			if (response instanceof Response) {
 				status = response.status;
 				responseHeaders = response.headers;
+				response.body?.cancel().catch(() => {});
 			}
-		} catch {
-			if (server.listenerCount("upgrade") === 1) rejectUpgradeRequest(socket, 500);
+		} catch (error) {
+			if (server.listenerCount("upgrade") === 1) rejectUpgradeRequest(socket, error instanceof RequestError ? 400 : 500);
+			return;
+		} finally {
+			handled = true;
+		}
+		if (socket.destroyed) {
+			rejectWaiter(request);
 			return;
 		}
 		const waiter = waiterMap.get(request);
@@ -1134,12 +1219,11 @@ const setupWebSocket = (options) => {
 		const addResponseHeaders = (headers) => {
 			appendResponseHeaders(headers, responseHeaders);
 		};
-		const reclaimWaiterOnClose = () => rejectWaiter(request);
-		socket.once("close", reclaimWaiterOnClose);
 		wss.on("headers", addResponseHeaders);
 		try {
 			wss.handleUpgrade(request, socket, head, (ws) => {
 				socket.off("close", reclaimWaiterOnClose);
+				socket.off("error", ignoreSocketError);
 				wss.emit("connection", ws, request);
 			});
 		} finally {
@@ -1486,6 +1570,17 @@ function prefixIssues(path, issues) {
 }
 function unwrapMessage(message) {
 	return typeof message === "string" ? message : message?.message;
+}
+/** The leading size checks of `defChecks` that set an upper bound, each paired with it. */
+function sizeCaps(defChecks) {
+	const caps = [];
+	for (const ch of defChecks ?? []) {
+		const d = ch._zod.def;
+		if (!/_(length|size)$|_equals$/.test(d.check)) break;
+		const max = d.maximum ?? d.length ?? d.size;
+		if (max >= 0) caps.push([max, ch]);
+	}
+	return caps;
 }
 function attachSchema(issues, start, inst) {
 	var _a;
@@ -2534,7 +2629,7 @@ var Doc = class {
 const version$1 = {
 	major: 4,
 	minor: 6,
-	patch: 5
+	patch: 7
 };
 //#endregion
 //#region node_modules/zod/v4/core/schemas.js
@@ -3034,6 +3129,26 @@ const $ZodNever = /*@__PURE__*/ $constructor("$ZodNever", (inst, def) => {
 		return payload;
 	};
 });
+function capSize(inst, size) {
+	const caps = sizeCaps(inst._zod.def.checks);
+	if (!caps.length) return;
+	const cap = Math.min(...caps.map((c) => c[0]));
+	const parse = inst._zod.parse;
+	inst._zod.parse = (payload, ctx) => {
+		const n = size(payload.value);
+		if (n > cap && !ctx?.skipChecks && ctx?.direction !== "backward") {
+			for (const [max, ch] of sizeCaps(inst._zod.def.checks)) if (n > max && ch._zod.def.when(payload)) {
+				const start = payload.issues.length;
+				ch._zod.check(payload);
+				payload.issues[start].continue = false;
+				attachSchema(payload.issues, start, inst);
+				return payload;
+			}
+		}
+		return parse(payload, ctx);
+	};
+}
+const arraySize = (input) => Array.isArray(input) ? input.length : -1;
 function handleArrayResult(result, final, index) {
 	if (result.issues.length) final.issues.push(...prefixIssues(index, result.issues));
 	final.value[index] = result.value;
@@ -3071,6 +3186,7 @@ const $ZodArray = /*@__PURE__*/ $constructor("$ZodArray", (inst, def) => {
 		if (proms.length) return Promise.all(proms).then(() => payload);
 		return payload;
 	};
+	capSize(inst, arraySize);
 });
 function handlePropertyResult(result, final, key, input, optin, optout) {
 	const isPresent = key in input;
@@ -8795,50 +8911,18 @@ var Hebits = class {
 	}
 };
 //#endregion
-//#region node_modules/hono/dist/compose.js
-var compose = (middleware, onError, onNotFound) => {
-	return (context, next) => {
-		let index = -1;
-		return dispatch(0);
-		async function dispatch(i) {
-			if (i <= index) throw new Error("next() called multiple times");
-			index = i;
-			let res;
-			let isError = false;
-			let handler;
-			if (middleware[i]) {
-				handler = middleware[i][0][0];
-				context.req.routeIndex = i;
-			} else handler = i === middleware.length && next || void 0;
-			if (handler) try {
-				res = await handler(context, () => dispatch(i + 1));
-			} catch (err) {
-				if (err instanceof Error && onError) {
-					context.error = err;
-					res = await onError(err, context);
-					isError = true;
-				} else throw err;
-			}
-			else if (context.finalized === false && onNotFound) res = await onNotFound(context);
-			if (res && (context.finalized === false || isError)) context.res = res;
-			return context;
-		}
-	};
-};
-//#endregion
 //#region node_modules/hono/dist/request/constants.js
-var GET_MATCH_RESULT = /* @__PURE__ */ Symbol();
+const GET_MATCH_RESULT = Symbol();
 //#endregion
 //#region node_modules/hono/dist/utils/buffer.js
-var bufferToFormData = (arrayBuffer, contentType) => {
+const bufferToFormData = (arrayBuffer, contentType) => {
 	return new Response(arrayBuffer, { headers: { "Content-Type": contentType.replace(/^[^;]+/, (mediaType) => mediaType.toLowerCase()) } }).formData();
 };
 //#endregion
 //#region node_modules/hono/dist/utils/body.js
-var MAX_NESTING_DEPTH = 32;
-var MAX_NESTED_OBJECTS = 1e4;
-var isRawRequest = (request) => "headers" in request;
-var parseBody = async (request, options = /* @__PURE__ */ Object.create(null)) => {
+const MAX_NESTED_OBJECTS = 1e4;
+const isRawRequest = (request) => "headers" in request;
+const parseBody = async (request, options = Object.create(null)) => {
 	const { all = false, dot = false } = options;
 	const mediaType = (isRawRequest(request) ? request.headers : request.raw.headers).get("Content-Type")?.split(";")[0].trim().toLowerCase();
 	if (mediaType === "multipart/form-data" || mediaType === "application/x-www-form-urlencoded") return parseFormData(request, {
@@ -8850,14 +8934,15 @@ var parseBody = async (request, options = /* @__PURE__ */ Object.create(null)) =
 async function parseFormData(request, options) {
 	if (!isRawRequest(request) && request.bodyCache.formData) return convertFormDataToBodyData(await request.bodyCache.formData, options);
 	const headers = isRawRequest(request) ? request.headers : request.raw.headers;
-	const formDataPromise = bufferToFormData(await request.arrayBuffer(), headers.get("Content-Type") || "");
+	const arrayBuffer = await request.arrayBuffer();
+	const formDataPromise = bufferToFormData(arrayBuffer, headers.get("Content-Type") || "");
 	if (!isRawRequest(request)) request.bodyCache.formData = formDataPromise;
 	const formData = await formDataPromise;
 	if (formData) return convertFormDataToBodyData(formData, options);
 	return {};
 }
 function convertFormDataToBodyData(formData, options) {
-	const form = /* @__PURE__ */ Object.create(null);
+	const form = Object.create(null);
 	const nestingState = { count: 0 };
 	formData.forEach((value, key) => {
 		if (!(options.all || key.endsWith("[]"))) form[key] = value;
@@ -8871,46 +8956,47 @@ function convertFormDataToBodyData(formData, options) {
 	});
 	return form;
 }
-var handleParsingAllValues = (form, key, value) => {
+const handleParsingAllValues = (form, key, value) => {
 	if (form[key] !== void 0) {
 		if (Array.isArray(form[key])) form[key].push(value);
 		else form[key] = [form[key], value];
 	} else if (!key.endsWith("[]")) form[key] = value;
 	else form[key] = [value];
 };
-var handleParsingNestedValues = (form, key, value, state) => {
-	if (/(?:^|\.)__proto__\./.test(key)) return;
+const handleParsingNestedValues = (form, key, value, state) => {
+	if (/(?:^|\.)(?:__proto__|constructor\.prototype)\./.test(key)) return;
 	let nestedForm = form;
-	const keys = key.split(".", MAX_NESTING_DEPTH + 2);
-	if (keys.length > MAX_NESTING_DEPTH + 1) throwNestingLimitExceeded();
-	keys.forEach((key2, index) => {
-		if (index === keys.length - 1) nestedForm[key2] = value;
+	const keys = key.split(".", 34);
+	if (keys.length > 33) throwNestingLimitExceeded();
+	keys.forEach((key, index) => {
+		if (index === keys.length - 1) nestedForm[key] = value;
 		else {
-			if (!nestedForm[key2] || typeof nestedForm[key2] !== "object" || Array.isArray(nestedForm[key2]) || nestedForm[key2] instanceof File) {
+			if (!nestedForm[key] || typeof nestedForm[key] !== "object" || Array.isArray(nestedForm[key]) || nestedForm[key] instanceof File) {
 				if (state.count++ >= MAX_NESTED_OBJECTS) throwNestingLimitExceeded();
-				nestedForm[key2] = /* @__PURE__ */ Object.create(null);
+				nestedForm[key] = Object.create(null);
 			}
-			nestedForm = nestedForm[key2];
+			nestedForm = nestedForm[key];
 		}
 	});
 };
-var throwNestingLimitExceeded = () => {
+const throwNestingLimitExceeded = () => {
 	throw new Error("Nesting limit exceeded");
 };
 //#endregion
 //#region node_modules/hono/dist/utils/url.js
-var splitPath = (path) => {
+const splitPath = (path) => {
 	const paths = path.split("/");
 	if (paths[0] === "") paths.shift();
 	return paths;
 };
-var splitRoutingPath = (routePath) => {
+const splitRoutingPath = (routePath) => {
 	const { groups, path } = extractGroupsFromPath(routePath);
-	return replaceGroupMarks(splitPath(path), groups);
+	const paths = splitPath(path);
+	return replaceGroupMarks(paths, groups);
 };
-var extractGroupsFromPath = (path) => {
+const extractGroupsFromPath = (path) => {
 	const groups = [];
-	path = path.replace(/\{[^}]+\}/g, (match, index) => {
+	path = path.replace(/\{(?:\{[\d,]+\}|[^}])+\}/g, (match, index) => {
 		const mark = `@${index}`;
 		groups.push([mark, match]);
 		return mark;
@@ -8920,7 +9006,7 @@ var extractGroupsFromPath = (path) => {
 		path
 	};
 };
-var replaceGroupMarks = (paths, groups) => {
+const replaceGroupMarks = (paths, groups) => {
 	for (let i = groups.length - 1; i >= 0; i--) {
 		const [mark] = groups[i];
 		for (let j = paths.length - 1; j >= 0; j--) if (paths[j].includes(mark)) {
@@ -8930,21 +9016,25 @@ var replaceGroupMarks = (paths, groups) => {
 	}
 	return paths;
 };
-var patternCache = {};
-var getPattern = (label, next) => {
+const patternCache = {};
+const getPattern = (label, next) => {
 	if (label === "*") return "*";
 	const match = label.match(/^\:([^\{\}]+)(?:\{(.+)\})?$/);
 	if (match) {
 		const cacheKey = `${label}#${next}`;
 		if (!patternCache[cacheKey]) {
-			if (match[2]) patternCache[cacheKey] = next && next[0] !== ":" && next[0] !== "*" ? [
+			if (match[2]) patternCache[cacheKey] = next === "" ? [
 				cacheKey,
 				match[1],
-				new RegExp(`^${match[2]}(?=/${next})`)
+				new RegExp(`^(?:${match[2]})(?=/$)`)
+			] : next && next[0] !== ":" && next[0] !== "*" ? [
+				cacheKey,
+				match[1],
+				new RegExp(`^(?:${match[2]})(?=/${next})`)
 			] : [
 				label,
 				match[1],
-				new RegExp(`^${match[2]}$`)
+				new RegExp(`^(?:${match[2]})$`)
 			];
 			else patternCache[cacheKey] = [
 				label,
@@ -8956,7 +9046,7 @@ var getPattern = (label, next) => {
 	}
 	return null;
 };
-var tryDecode = (str, decoder) => {
+const tryDecode = (str, decoder) => {
 	try {
 		return decoder(str);
 	} catch {
@@ -8969,10 +9059,10 @@ var tryDecode = (str, decoder) => {
 		});
 	}
 };
-var tryDecodeURI = (str) => tryDecode(str, decodeURI);
-var getPath = (request) => {
+const decodeURIWithPreservedPercent = (value) => decodeURI(value.includes("%25") ? value.replace(/%25/g, "%2525") : value);
+const getPath = (request) => {
 	const url = request.url;
-	const start = url.indexOf("/", url.indexOf(":") + 4);
+	const start = url.charCodeAt(0) === 47 ? 0 : url.indexOf("/", url.indexOf(":") + 4);
 	let i = start;
 	for (; i < url.length; i++) {
 		const charCode = url.charCodeAt(i);
@@ -8981,64 +9071,56 @@ var getPath = (request) => {
 			const hashIndex = url.indexOf("#", i);
 			const end = queryIndex === -1 ? hashIndex === -1 ? void 0 : hashIndex : hashIndex === -1 ? queryIndex : Math.min(queryIndex, hashIndex);
 			const path = url.slice(start, end);
-			return tryDecodeURI(path.includes("%25") ? path.replace(/%25/g, "%2525") : path);
+			const decoded = tryDecode(path, decodeURIWithPreservedPercent);
+			if (/%(?![0-9A-Fa-f]{2})/.test(path)) {
+				const rewritten = new URL("http://localhost");
+				rewritten.pathname = decoded.replace(/[\\\t\n\r]/g, encodeURIComponent);
+				if (tryDecode(rewritten.pathname, decodeURIWithPreservedPercent) !== decoded) return tryDecode(path.replace(/%(?![0-9A-Fa-f]{2})/g, "%25"), decodeURIWithPreservedPercent);
+			}
+			return decoded;
 		} else if (charCode === 63 || charCode === 35) break;
 	}
 	return url.slice(start, i);
 };
-var getPathNoStrict = (request) => {
+const getPathNoStrict = (request) => {
 	const result = getPath(request);
 	return result.length > 1 && result.at(-1) === "/" ? result.slice(0, -1) : result;
 };
-var mergePath = (base, sub, ...rest) => {
+const mergePath = (base, sub, ...rest) => {
 	if (rest.length) sub = mergePath(sub, ...rest);
 	return `${base?.[0] === "/" ? "" : "/"}${base}${sub === "/" ? "" : `${base?.at(-1) === "/" ? "" : "/"}${sub?.[0] === "/" ? sub.slice(1) : sub}`}`;
 };
-var checkOptionalParameter = (path) => {
-	if (path.charCodeAt(path.length - 1) !== 63 || !path.includes(":")) return null;
-	const segments = path.split("/");
-	const results = [];
-	let basePath = "";
-	segments.forEach((segment) => {
-		if (segment !== "" && !/\:/.test(segment)) basePath += "/" + segment;
-		else if (/\:/.test(segment)) {
-			if (segment.charCodeAt(segment.length - 1) === 63) {
-				if (results.length === 0 && basePath === "") results.push("/");
-				else results.push(basePath);
-				const optionalSegment = segment.slice(0, -1);
-				basePath += "/" + optionalSegment;
-				results.push(basePath);
-			} else basePath += "/" + segment;
-		}
-	});
-	return results.filter((v, i, a) => a.indexOf(v) === i);
-};
-var tryDecodeURIComponent = (str) => str.indexOf("%") !== -1 ? tryDecode(str, decodeURIComponent_) : str;
-var _decodeURI = (value) => {
+const tryDecodeURIComponent = (str) => str.indexOf("%") !== -1 ? tryDecode(str, decodeURIComponent_) : str;
+const _decodeURI = (value) => {
 	if (value.indexOf("+") !== -1) value = value.replace(/\+/g, " ");
 	return tryDecodeURIComponent(value);
 };
-var _getQueryParam = (url, key, multiple) => {
+const _getQueryParam = (url, key, multiple) => {
 	const hashIndex = url.indexOf("#", 8);
 	if (hashIndex !== -1) url = url.slice(0, hashIndex);
 	let encoded;
-	if (!multiple && key && key.indexOf("%") === -1 && key.indexOf("+") === -1) {
-		let keyIndex2 = url.indexOf("?", 8);
-		if (keyIndex2 === -1) return;
-		if (!url.startsWith(key, keyIndex2 + 1)) keyIndex2 = url.indexOf(`&${key}`, keyIndex2 + 1);
-		while (keyIndex2 !== -1) {
-			const trailingKeyCode = url.charCodeAt(keyIndex2 + key.length + 1);
-			if (trailingKeyCode === 61) {
-				const valueIndex = keyIndex2 + key.length + 2;
-				const endIndex = url.indexOf("&", valueIndex);
-				return _decodeURI(url.slice(valueIndex, endIndex === -1 ? void 0 : endIndex));
-			} else if (trailingKeyCode == 38 || isNaN(trailingKeyCode)) return "";
-			keyIndex2 = url.indexOf(`&${key}`, keyIndex2 + 1);
+	if (!multiple && key && !/[%+&=]/.test(key)) {
+		const queryIndex = url.indexOf("?", 8);
+		let keyIndex = queryIndex;
+		if (keyIndex === -1) return;
+		if (!url.startsWith(key, keyIndex + 1)) keyIndex = url.indexOf(`&${key}`, keyIndex + 1);
+		while (keyIndex !== -1) {
+			const trailingKeyCode = url.charCodeAt(keyIndex + key.length + 1);
+			if (trailingKeyCode === 61 || trailingKeyCode === 38 || isNaN(trailingKeyCode)) {
+				if (keyIndex > queryIndex && /(?:^|&)[^=&]*[%+]/.test(url.slice(queryIndex + 1, keyIndex))) break;
+				if (trailingKeyCode === 61) {
+					const valueIndex = keyIndex + key.length + 2;
+					const endIndex = url.indexOf("&", valueIndex);
+					return _decodeURI(url.slice(valueIndex, endIndex === -1 ? void 0 : endIndex));
+				}
+				return "";
+			}
+			keyIndex = url.indexOf(`&${key}`, keyIndex + 1);
 		}
 		encoded = /[%+]/.test(url);
 		if (!encoded) return;
 	}
-	const results = /* @__PURE__ */ Object.create(null);
+	const results = Object.create(null);
 	encoded ??= /[%+]/.test(url);
 	let keyIndex = url.indexOf("?", 8);
 	while (keyIndex !== -1) {
@@ -9062,44 +9144,19 @@ var _getQueryParam = (url, key, multiple) => {
 	}
 	return key ? results[key] : results;
 };
-var getQueryParam = _getQueryParam;
-var getQueryParams = (url, key) => {
+const getQueryParam = _getQueryParam;
+const getQueryParams = (url, key) => {
 	return _getQueryParam(url, key, true);
 };
-var decodeURIComponent_ = decodeURIComponent;
+const decodeURIComponent_ = decodeURIComponent;
 //#endregion
 //#region node_modules/hono/dist/request.js
+const utf8TextRegex = /^(?:text\/|application\/(?:[\w.-]+\+)?json|application\/x-www-form-urlencoded)(?!.*charset=(?!utf-?8\b))/i;
 var HonoRequest = class {
-	/**
-	* `.raw` can get the raw Request object.
-	*
-	* @see {@link https://hono.dev/docs/api/request#raw}
-	*
-	* @example
-	* ```ts
-	* // For Cloudflare Workers
-	* app.post('/', async (c) => {
-	*   const metadata = c.req.raw.cf?.hostMetadata?
-	*   ...
-	* })
-	* ```
-	*/
 	raw;
 	#validatedData;
 	#matchResult;
 	routeIndex = 0;
-	/**
-	* `.path` can get the pathname of the request.
-	*
-	* @see {@link https://hono.dev/docs/api/request#path}
-	*
-	* @example
-	* ```ts
-	* app.get('/about/me', (c) => {
-	*   const pathname = c.req.path // `/about/me`
-	* })
-	* ```
-	*/
 	path;
 	bodyCache = {};
 	constructor(request, path = "/", matchResult = [[]]) {
@@ -9135,7 +9192,7 @@ var HonoRequest = class {
 	}
 	header(name) {
 		if (name) return this.raw.headers.get(name) ?? void 0;
-		const headerData = /* @__PURE__ */ Object.create(null);
+		const headerData = Object.create(null);
 		this.raw.headers.forEach((value, key) => {
 			headerData[key] = value;
 		});
@@ -9146,211 +9203,62 @@ var HonoRequest = class {
 	}
 	#cachedBody = (key) => {
 		const { bodyCache, raw } = this;
-		const cachedBody = bodyCache[key];
-		if (cachedBody) return cachedBody;
-		for (const anyCachedKey in bodyCache) return bodyCache[anyCachedKey].then((body) => {
-			if (anyCachedKey === "json") body = JSON.stringify(body);
-			const contentType = anyCachedKey === "formData" ? void 0 : raw.headers.get("content-type");
-			return new Response(body, { headers: contentType ? { "Content-Type": contentType } : void 0 })[key]();
-		});
-		return bodyCache[key] = raw[key]();
+		const cached = bodyCache[key];
+		if (cached) return cached;
+		const contentType = raw.headers.get("content-type");
+		if (key === "text") return bodyCache.text ??= !bodyCache.arrayBuffer && contentType && utf8TextRegex.test(contentType) ? raw.text() : this.#cachedBody("arrayBuffer").then((buffer) => new TextDecoder().decode(buffer));
+		const bytes = bodyCache.arrayBuffer ??= bodyCache.text ? bodyCache.text.then((text) => new TextEncoder().encode(text).buffer) : raw.arrayBuffer();
+		if (key === "arrayBuffer") return bytes;
+		return bodyCache[key] ??= bytes.then((buffer) => new Response(buffer, { headers: contentType ? { "Content-Type": contentType } : void 0 })[key]());
 	};
-	/**
-	* `.json()` can parse Request body of type `application/json`
-	*
-	* @see {@link https://hono.dev/docs/api/request#json}
-	*
-	* @example
-	* ```ts
-	* app.post('/entry', async (c) => {
-	*   const body = await c.req.json()
-	* })
-	* ```
-	*/
 	json() {
 		return this.#cachedBody("text").then((text) => JSON.parse(text));
 	}
-	/**
-	* `.text()` can parse Request body of type `text/plain`
-	*
-	* @see {@link https://hono.dev/docs/api/request#text}
-	*
-	* @example
-	* ```ts
-	* app.post('/entry', async (c) => {
-	*   const body = await c.req.text()
-	* })
-	* ```
-	*/
 	text() {
 		return this.#cachedBody("text");
 	}
-	/**
-	* `.arrayBuffer()` parse Request body as an `ArrayBuffer`
-	*
-	* @see {@link https://hono.dev/docs/api/request#arraybuffer}
-	*
-	* @example
-	* ```ts
-	* app.post('/entry', async (c) => {
-	*   const body = await c.req.arrayBuffer()
-	* })
-	* ```
-	*/
 	arrayBuffer() {
 		return this.#cachedBody("arrayBuffer");
 	}
-	/**
-	* `.bytes()` parses the request body as a `Uint8Array`.
-	*
-	* @see {@link https://hono.dev/docs/api/request#bytes}
-	*
-	* @example
-	* ```ts
-	* app.post('/entry', async (c) => {
-	*   const body = await c.req.bytes()
-	* })
-	* ```
-	*/
 	bytes() {
 		return this.#cachedBody("arrayBuffer").then((buffer) => new Uint8Array(buffer));
 	}
-	/**
-	* Parses the request body as a `Blob`.
-	* @example
-	* ```ts
-	* app.post('/entry', async (c) => {
-	*   const body = await c.req.blob();
-	* });
-	* ```
-	* @see https://hono.dev/docs/api/request#blob
-	*/
 	blob() {
 		return this.#cachedBody("blob");
 	}
-	/**
-	* Parses the request body as `FormData`.
-	* @example
-	* ```ts
-	* app.post('/entry', async (c) => {
-	*   const body = await c.req.formData();
-	* });
-	* ```
-	* @see https://hono.dev/docs/api/request#formdata
-	*/
 	formData() {
 		return this.#cachedBody("formData");
 	}
-	/**
-	* Adds validated data to the request.
-	*
-	* @param target - The target of the validation.
-	* @param data - The validated data to add.
-	*/
 	addValidatedData(target, data) {
 		(this.#validatedData ??= {})[target] = data;
 	}
 	valid(target) {
 		return this.#validatedData?.[target];
 	}
-	/**
-	* `.url()` can get the request url strings.
-	*
-	* @see {@link https://hono.dev/docs/api/request#url}
-	*
-	* @example
-	* ```ts
-	* app.get('/about/me', (c) => {
-	*   const url = c.req.url // `http://localhost:8787/about/me`
-	*   ...
-	* })
-	* ```
-	*/
 	get url() {
 		return this.raw.url;
 	}
-	/**
-	* `.method()` can get the method name of the request.
-	*
-	* @see {@link https://hono.dev/docs/api/request#method}
-	*
-	* @example
-	* ```ts
-	* app.get('/about/me', (c) => {
-	*   const method = c.req.method // `GET`
-	* })
-	* ```
-	*/
 	get method() {
 		return this.raw.method;
 	}
 	get [GET_MATCH_RESULT]() {
 		return this.#matchResult;
 	}
-	/**
-	* `.matchedRoutes()` can return a matched route in the handler
-	*
-	* @deprecated
-	*
-	* Use matchedRoutes helper defined in "hono/route" instead.
-	*
-	* @see {@link https://hono.dev/docs/api/request#matchedroutes}
-	*
-	* @example
-	* ```ts
-	* app.use('*', async function logger(c, next) {
-	*   await next()
-	*   c.req.matchedRoutes.forEach(({ handler, method, path }, i) => {
-	*     const name = handler.name || (handler.length < 2 ? '[handler]' : '[middleware]')
-	*     console.log(
-	*       method,
-	*       ' ',
-	*       path,
-	*       ' '.repeat(Math.max(10 - path.length, 0)),
-	*       name,
-	*       i === c.req.routeIndex ? '<- respond from here' : ''
-	*     )
-	*   })
-	* })
-	* ```
-	*/
-	get matchedRoutes() {
-		return this.#matchResult[0].map(([[, route]]) => route);
-	}
-	/**
-	* `routePath()` can retrieve the path registered within the handler
-	*
-	* @deprecated
-	*
-	* Use routePath helper defined in "hono/route" instead.
-	*
-	* @see {@link https://hono.dev/docs/api/request#routepath}
-	*
-	* @example
-	* ```ts
-	* app.get('/posts/:id', (c) => {
-	*   return c.json({ path: c.req.routePath })
-	* })
-	* ```
-	*/
-	get routePath() {
-		return this.#matchResult[0].map(([[, route]]) => route)[this.routeIndex].path;
-	}
 };
 //#endregion
 //#region node_modules/hono/dist/utils/html.js
-var HtmlEscapedCallbackPhase = {
+const HtmlEscapedCallbackPhase = {
 	Stringify: 1,
 	BeforeStream: 2,
 	Stream: 3
 };
-var raw = (value, callbacks) => {
+const raw = (value, callbacks) => {
 	const escapedString = new String(value);
 	escapedString.isEscaped = true;
 	escapedString.callbacks = callbacks;
 	return escapedString;
 };
-var resolveCallback = async (str, phase, preserveCallbacks, context, buffer) => {
+const resolveCallback = async (str, phase, preserveCallbacks, context, buffer) => {
 	if (typeof str === "object" && !(str instanceof String)) {
 		if (!(str instanceof Promise)) str = str.toString();
 		if (str instanceof Promise) str = await str;
@@ -9363,54 +9271,27 @@ var resolveCallback = async (str, phase, preserveCallbacks, context, buffer) => 
 		phase,
 		buffer,
 		context
-	}))).then((res) => Promise.all(res.filter(Boolean).map((str2) => resolveCallback(str2, phase, false, context, buffer))).then(() => buffer[0]));
+	}))).then((res) => Promise.all(res.filter(Boolean).map((str) => resolveCallback(str, phase, false, context, buffer))).then(() => buffer[0]));
 	if (preserveCallbacks) return raw(await resStr, callbacks);
 	else return resStr;
 };
 //#endregion
 //#region node_modules/hono/dist/context.js
-var TEXT_PLAIN = "text/plain; charset=UTF-8";
-var setDefaultContentType = (contentType, headers) => {
+const TEXT_PLAIN = "text/plain; charset=UTF-8";
+const setDefaultContentType = (contentType, headers) => {
 	return {
 		"Content-Type": contentType,
 		...headers
 	};
 };
-var createResponseInstance = (body, init) => new Response(body, init);
+const createResponseInstance = (body, init) => new Response(body, init);
 var Context = class {
 	#rawRequest;
 	#req;
-	/**
-	* `.env` can get bindings (environment variables, secrets, KV namespaces, D1 database, R2 bucket etc.) in Cloudflare Workers.
-	*
-	* @see {@link https://hono.dev/docs/api/context#env}
-	*
-	* @example
-	* ```ts
-	* // Environment object for Cloudflare Workers
-	* app.get('*', async c => {
-	*   const counter = c.env.COUNTER
-	* })
-	* ```
-	*/
+	errorHandler;
 	env = {};
 	#var;
 	finalized = false;
-	/**
-	* `.error` can get the error object from the middleware if the Handler throws an error.
-	*
-	* @see {@link https://hono.dev/docs/api/context#error}
-	*
-	* @example
-	* ```ts
-	* app.use('*', async (c, next) => {
-	*   await next()
-	*   if (c.error) {
-	*     // do something...
-	*   }
-	* })
-	* ```
-	*/
 	error;
 	#status;
 	#executionCtx;
@@ -9421,61 +9302,32 @@ var Context = class {
 	#preparedHeaders;
 	#matchResult;
 	#path;
-	/**
-	* Creates an instance of the Context class.
-	*
-	* @param req - The Request object.
-	* @param options - Optional configuration options for the context.
-	*/
 	constructor(req, options) {
 		this.#rawRequest = req;
 		if (options) {
 			this.#executionCtx = options.executionCtx;
 			this.env = options.env;
 			this.#notFoundHandler = options.notFoundHandler;
+			this.errorHandler = options.errorHandler;
 			this.#path = options.path;
 			this.#matchResult = options.matchResult;
 		}
 	}
-	/**
-	* `.req` is the instance of {@link HonoRequest}.
-	*/
 	get req() {
 		this.#req ??= new HonoRequest(this.#rawRequest, this.#path, this.#matchResult);
 		return this.#req;
 	}
-	/**
-	* @see {@link https://hono.dev/docs/api/context#event}
-	* The FetchEvent associated with the current request.
-	*
-	* @throws Will throw an error if the context does not have a FetchEvent.
-	*/
 	get event() {
 		if (this.#executionCtx && "respondWith" in this.#executionCtx) return this.#executionCtx;
 		else throw Error("This context has no FetchEvent");
 	}
-	/**
-	* @see {@link https://hono.dev/docs/api/context#executionctx}
-	* The ExecutionContext associated with the current request.
-	*
-	* @throws Will throw an error if the context does not have an ExecutionContext.
-	*/
 	get executionCtx() {
 		if (this.#executionCtx) return this.#executionCtx;
 		else throw Error("This context has no ExecutionContext");
 	}
-	/**
-	* @see {@link https://hono.dev/docs/api/context#res}
-	* The Response object for the current request.
-	*/
 	get res() {
 		return this.#res ||= createResponseInstance(null, { headers: this.#preparedHeaders ??= new Headers() });
 	}
-	/**
-	* Sets the Response object for the current request.
-	*
-	* @param _res - The Response object to set.
-	*/
 	set res(_res) {
 		if (this.#res && _res) {
 			_res = createResponseInstance(_res.body, _res);
@@ -9491,132 +9343,48 @@ var Context = class {
 		this.#res = _res;
 		this.finalized = true;
 	}
-	/**
-	* `.render()` can create a response within a layout.
-	*
-	* @see {@link https://hono.dev/docs/api/context#render-setrenderer}
-	*
-	* @example
-	* ```ts
-	* app.get('/', (c) => {
-	*   return c.render('Hello!')
-	* })
-	* ```
-	*/
-	render = (...args) => {
-		this.#renderer ??= (content) => this.html(content);
-		return this.#renderer(...args);
-	};
-	/**
-	* Sets the layout for the response.
-	*
-	* @param layout - The layout to set.
-	* @returns The layout function.
-	*/
-	setLayout = (layout) => this.#layout = layout;
-	/**
-	* Gets the current layout for the response.
-	*
-	* @returns The current layout function.
-	*/
-	getLayout = () => this.#layout;
-	/**
-	* `.setRenderer()` can set the layout in the custom middleware.
-	*
-	* @see {@link https://hono.dev/docs/api/context#render-setrenderer}
-	*
-	* @example
-	* ```tsx
-	* app.use('*', async (c, next) => {
-	*   c.setRenderer((content) => {
-	*     return c.html(
-	*       <html>
-	*         <body>
-	*           <p>{content}</p>
-	*         </body>
-	*       </html>
-	*     )
-	*   })
-	*   await next()
-	* })
-	* ```
-	*/
-	setRenderer = (renderer) => {
-		this.#renderer = renderer;
-	};
-	/**
-	* `.header()` can set headers.
-	*
-	* @see {@link https://hono.dev/docs/api/context#header}
-	*
-	* @example
-	* ```ts
-	* app.get('/welcome', (c) => {
-	*   // Set headers
-	*   c.header('X-Message', 'Hello!')
-	*   c.header('Content-Type', 'text/plain')
-	*
-	*   // Append multiple headers using the append option (e.g. Vary)
-	*   c.header('Vary', 'Accept-Encoding', { append: true })
-	*   c.header('Vary', 'User-Agent', { append: true })
-	*
-	*   return c.body('Thank you for coming')
-	* })
-	* ```
-	*/
-	header = (name, value, options) => {
-		if (this.finalized) this.#res = createResponseInstance(this.#res.body, this.#res);
-		const headers = this.#res ? this.#res.headers : this.#preparedHeaders ??= new Headers();
-		if (value === void 0) headers.delete(name);
-		else if (options?.append) headers.append(name, value);
-		else headers.set(name, value);
-	};
-	status = (status) => {
-		this.#status = status;
-	};
-	/**
-	* `.set()` can set the value specified by the key.
-	*
-	* @see {@link https://hono.dev/docs/api/context#set-get}
-	*
-	* @example
-	* ```ts
-	* app.use('*', async (c, next) => {
-	*   c.set('message', 'Hono is hot!!')
-	*   await next()
-	* })
-	* ```
-	*/
-	set = (key, value) => {
-		this.#var ??= /* @__PURE__ */ new Map();
-		this.#var.set(key, value);
-	};
-	/**
-	* `.get()` can use the value specified by the key.
-	*
-	* @see {@link https://hono.dev/docs/api/context#set-get}
-	*
-	* @example
-	* ```ts
-	* app.get('/', (c) => {
-	*   const message = c.get('message')
-	*   return c.text(`The message is "${message}"`)
-	* })
-	* ```
-	*/
-	get = (key) => {
-		return this.#var ? this.#var.get(key) : void 0;
-	};
-	/**
-	* `.var` can access the value of a variable.
-	*
-	* @see {@link https://hono.dev/docs/api/context#var}
-	*
-	* @example
-	* ```ts
-	* const result = c.var.client.oneMethod()
-	* ```
-	*/
+	get render() {
+		return (...args) => {
+			this.#renderer ??= (content) => this.html(content);
+			return this.#renderer(...args);
+		};
+	}
+	get setLayout() {
+		return (layout) => this.#layout = layout;
+	}
+	get getLayout() {
+		return () => this.#layout;
+	}
+	get setRenderer() {
+		return (renderer) => {
+			this.#renderer = renderer;
+		};
+	}
+	get header() {
+		return (name, value, options) => {
+			if (this.finalized && !this.#res.bodyUsed) this.#res = createResponseInstance(this.#res.body, this.#res);
+			const headers = this.#res ? this.#res.headers : this.#preparedHeaders ??= new Headers();
+			if (value === void 0) headers.delete(name);
+			else if (options?.append) headers.append(name, value);
+			else headers.set(name, value);
+		};
+	}
+	get status() {
+		return (status) => {
+			this.#status = status;
+		};
+	}
+	get set() {
+		return (key, value) => {
+			this.#var ??= /* @__PURE__ */ new Map();
+			this.#var.set(key, value);
+		};
+	}
+	get get() {
+		return (key) => {
+			return this.#var ? this.#var.get(key) : void 0;
+		};
+	}
 	get var() {
 		if (!this.#var) return {};
 		return Object.fromEntries(this.#var);
@@ -9645,108 +9413,89 @@ var Context = class {
 				}
 			}
 		}
+		const status = typeof arg === "number" ? arg : arg?.status ?? this.#status;
 		return createResponseInstance(data, {
-			status: typeof arg === "number" ? arg : arg?.status ?? this.#status,
+			status,
 			headers: responseHeaders ?? headers
 		});
 	}
-	newResponse = (...args) => this.#newResponse(...args);
-	/**
-	* `.body()` can return the HTTP response.
-	* You can set headers with `.header()` and set HTTP status code with `.status`.
-	* This can also be set in `.text()`, `.json()` and so on.
-	*
-	* @see {@link https://hono.dev/docs/api/context#body}
-	*
-	* @example
-	* ```ts
-	* app.get('/welcome', (c) => {
-	*   // Set headers
-	*   c.header('X-Message', 'Hello!')
-	*   c.header('Content-Type', 'text/plain')
-	*   // Set HTTP status code
-	*   c.status(201)
-	*
-	*   // Return the response body
-	*   return c.body('Thank you for coming')
-	* })
-	* ```
-	*/
-	body = (data, arg, headers) => this.#newResponse(data, arg, headers);
-	/**
-	* `.text()` can render text as `Content-Type:text/plain`.
-	*
-	* @see {@link https://hono.dev/docs/api/context#text}
-	*
-	* @example
-	* ```ts
-	* app.get('/say', (c) => {
-	*   return c.text('Hello!')
-	* })
-	* ```
-	*/
-	text = (text, arg, headers) => {
-		return !this.#preparedHeaders && !this.#status && !arg && !headers && !this.finalized ? new Response(text) : this.#newResponse(text, arg, setDefaultContentType(TEXT_PLAIN, headers));
-	};
-	/**
-	* `.json()` can render JSON as `Content-Type:application/json`.
-	*
-	* @see {@link https://hono.dev/docs/api/context#json}
-	*
-	* @example
-	* ```ts
-	* app.get('/api', (c) => {
-	*   return c.json({ message: 'Hello!' })
-	* })
-	* ```
-	*/
-	json = (object, arg, headers) => {
-		return this.#newResponse(JSON.stringify(object), arg, setDefaultContentType("application/json", headers));
-	};
-	html = (html, arg, headers) => {
-		const res = (html2) => this.#newResponse(html2, arg, setDefaultContentType("text/html; charset=UTF-8", headers));
-		return typeof html === "object" ? resolveCallback(html, HtmlEscapedCallbackPhase.Stringify, false, {}).then(res) : res(html);
-	};
-	/**
-	* `.redirect()` can Redirect, default status code is 302.
-	*
-	* @see {@link https://hono.dev/docs/api/context#redirect}
-	*
-	* @example
-	* ```ts
-	* app.get('/redirect', (c) => {
-	*   return c.redirect('/')
-	* })
-	* app.get('/redirect-permanently', (c) => {
-	*   return c.redirect('/', 301)
-	* })
-	* ```
-	*/
-	redirect = (location, status) => {
-		const locationString = String(location);
-		this.header("Location", !/[^\x00-\xFF]/.test(locationString) ? locationString : encodeURI(locationString));
-		return this.newResponse(null, status ?? 302);
-	};
-	/**
-	* `.notFound()` can return the Not Found Response.
-	*
-	* @see {@link https://hono.dev/docs/api/context#notfound}
-	*
-	* @example
-	* ```ts
-	* app.get('/notfound', (c) => {
-	*   return c.notFound()
-	* })
-	* ```
-	*/
-	notFound = () => {
-		this.#notFoundHandler ??= () => createResponseInstance();
-		return this.#notFoundHandler(this);
+	get newResponse() {
+		return (...args) => this.#newResponse(...args);
+	}
+	get body() {
+		return (data, arg, headers) => this.#newResponse(data, arg, headers);
+	}
+	get text() {
+		return (text, arg, headers) => {
+			return !this.#preparedHeaders && !this.#status && !arg && !headers && !this.finalized ? new Response(text) : this.#newResponse(text, arg, setDefaultContentType(TEXT_PLAIN, headers));
+		};
+	}
+	get json() {
+		return (object, arg, headers) => {
+			const body = JSON.stringify(object);
+			if (body === void 0) throw new TypeError("Value is not JSON serializable");
+			return this.#newResponse(body, arg, setDefaultContentType("application/json", headers));
+		};
+	}
+	get html() {
+		return (html, arg, headers) => {
+			const res = (html) => this.#newResponse(html, arg, setDefaultContentType("text/html; charset=UTF-8", headers));
+			return typeof html === "object" ? resolveCallback(html, HtmlEscapedCallbackPhase.Stringify, false, {}).then(res) : res(html);
+		};
+	}
+	get redirect() {
+		return (location, status) => {
+			const locationString = String(location);
+			this.header("Location", !/[^\x00-\xFF]/.test(locationString) ? locationString : encodeURI(locationString));
+			return this.newResponse(null, status ?? 302);
+		};
+	}
+	get notFound() {
+		return () => {
+			this.#notFoundHandler ??= () => createResponseInstance();
+			return this.#notFoundHandler(this);
+		};
+	}
+};
+//#endregion
+//#region node_modules/hono/dist/compose.js
+const toError = (err) => err instanceof Error ? err : new Error(typeof err === "string" ? err : void 0, { cause: err });
+const compose = (middleware, onError, onNotFound) => {
+	return (context, next) => {
+		let index = -1;
+		return dispatch(0);
+		async function dispatch(i) {
+			if (i <= index) throw new Error("next() called multiple times");
+			index = i;
+			let res;
+			let isError = false;
+			let handler;
+			if (middleware[i]) {
+				handler = middleware[i][0][0];
+				context.req.routeIndex = i;
+			} else handler = i === middleware.length && next || void 0;
+			if (handler) try {
+				res = await handler(context, () => {
+					const routeIndex = context.req.routeIndex;
+					return dispatch(i + 1).finally(() => context.req.routeIndex = routeIndex);
+				});
+			} catch (err) {
+				if (onError) {
+					const error = toError(err);
+					context.error = error;
+					res = await onError(error, context);
+					isError = true;
+				} else throw err;
+			}
+			else if (context.finalized === false && onNotFound) res = await onNotFound(context);
+			if (res && (context.finalized === false || isError)) context.res = res;
+			return context;
+		}
 	};
 };
 //#endregion
 //#region node_modules/hono/dist/router.js
-var METHODS = [
+const METHODS = [
 	"get",
 	"post",
 	"put",
@@ -9755,17 +9504,18 @@ var METHODS = [
 	"patch",
 	"query"
 ];
-var MESSAGE_MATCHER_IS_ALREADY_BUILT = "Can not add a route since the matcher is already built.";
+const MESSAGE_MATCHER_IS_ALREADY_BUILT = "Can not add a route since the matcher is already built.";
 var UnsupportedPathError = class extends Error {};
 //#endregion
 //#region node_modules/hono/dist/utils/constants.js
-var COMPOSED_HANDLER = "__COMPOSED_HANDLER";
+const COMPOSED_HANDLER = "__COMPOSED_HANDLER";
+const HANDLER_PARTS = Symbol.for("hono.handlerParts");
 //#endregion
 //#region node_modules/hono/dist/hono-base.js
-var notFoundHandler = (c) => {
+const notFoundHandler = (c) => {
 	return c.text("404 Not Found", 404);
 };
-var errorHandler = (err, c) => {
+const errorHandler = (err, c) => {
 	if ("getResponse" in err) {
 		const res = err.getResponse();
 		return c.newResponse(res.body, res);
@@ -9773,7 +9523,7 @@ var errorHandler = (err, c) => {
 	console.error(err);
 	return c.text("Internal Server Error", 500);
 };
-var Hono$1 = class _Hono {
+var Hono$1 = class Hono {
 	get;
 	post;
 	put;
@@ -9827,7 +9577,7 @@ var Hono$1 = class _Hono {
 		this.getPath = strict ?? true ? options.getPath ?? getPath : getPathNoStrict;
 	}
 	#clone() {
-		const clone = new _Hono({
+		const clone = new Hono({
 			router: this.router,
 			getPath: this.getPath
 		});
@@ -9838,165 +9588,47 @@ var Hono$1 = class _Hono {
 	}
 	#notFoundHandler = notFoundHandler;
 	errorHandler = errorHandler;
-	/**
-	* `.route()` allows grouping other Hono instance in routes.
-	*
-	* @see {@link https://hono.dev/docs/api/routing#grouping}
-	*
-	* @param {string} path - base Path
-	* @param {Hono} app - other Hono instance
-	* @returns {Hono} routed Hono instance
-	*
-	* @example
-	* ```ts
-	* const app = new Hono()
-	* const app2 = new Hono()
-	*
-	* app2.get("/user", (c) => c.text("user"))
-	* app.route("/api", app2) // GET /api/user
-	* ```
-	*/
 	route(path, app) {
 		const subApp = this.basePath(path);
 		app.routes.map((r) => {
 			let handler;
 			if (app.errorHandler === errorHandler) handler = r.handler;
 			else {
-				handler = async (c, next) => (await compose([], app.errorHandler)(c, () => r.handler(c, next))).res;
+				handler = async (c, next) => {
+					const writable = c;
+					const outer = c.errorHandler;
+					writable.errorHandler = app.errorHandler;
+					try {
+						return (await compose([], app.errorHandler)(c, () => r.handler(c, next))).res;
+					} finally {
+						writable.errorHandler = outer;
+					}
+				};
 				handler[COMPOSED_HANDLER] = r.handler;
 			}
 			subApp.#addRoute(r.method, r.path, handler, r.basePath);
 		});
 		return this;
 	}
-	/**
-	* `.basePath()` allows base paths to be specified.
-	*
-	* @see {@link https://hono.dev/docs/api/routing#base-path}
-	*
-	* @param {string} path - base Path
-	* @returns {Hono} changed Hono instance
-	*
-	* @example
-	* ```ts
-	* const api = new Hono().basePath('/api')
-	* ```
-	*/
 	basePath(path) {
 		const subApp = this.#clone();
 		subApp._basePath = mergePath(this._basePath, path);
 		return subApp;
 	}
-	/**
-	* `.onError()` handles an error and returns a customized Response.
-	*
-	* @see {@link https://hono.dev/docs/api/hono#error-handling}
-	*
-	* @param {ErrorHandler} handler - request Handler for error
-	* @returns {Hono} changed Hono instance
-	*
-	* @example
-	* ```ts
-	* app.onError((err, c) => {
-	*   console.error(`${err}`)
-	*   return c.text('Custom Error Message', 500)
-	* })
-	* ```
-	*/
 	onError = (handler) => {
 		this.errorHandler = handler;
 		return this;
 	};
-	/**
-	* `.notFound()` allows you to customize a Not Found Response.
-	*
-	* @see {@link https://hono.dev/docs/api/hono#not-found}
-	*
-	* @param {NotFoundHandler} handler - request handler for not-found
-	* @returns {Hono} changed Hono instance
-	*
-	* @example
-	* ```ts
-	* app.notFound((c) => {
-	*   return c.text('Custom 404 Message', 404)
-	* })
-	* ```
-	*/
 	notFound = (handler) => {
 		this.#notFoundHandler = handler;
 		return this;
 	};
-	/**
-	* `.mount()` allows you to mount applications built with other frameworks into your Hono application.
-	*
-	* @see {@link https://hono.dev/docs/api/hono#mount}
-	*
-	* @param {string} path - base Path
-	* @param {Function} applicationHandler - other Request Handler
-	* @param {MountOptions} [options] - options of `.mount()`
-	* @returns {Hono} mounted Hono instance
-	*
-	* @example
-	* ```ts
-	* import { Router as IttyRouter } from 'itty-router'
-	* import { Hono } from 'hono'
-	* // Create itty-router application
-	* const ittyRouter = IttyRouter()
-	* // GET /itty-router/hello
-	* ittyRouter.get('/hello', () => new Response('Hello from itty-router'))
-	*
-	* const app = new Hono()
-	* app.mount('/itty-router', ittyRouter.handle)
-	* ```
-	*
-	* @example
-	* ```ts
-	* const app = new Hono()
-	* // Send the request to another application without modification.
-	* app.mount('/app', anotherApp, {
-	*   replaceRequest: (req) => req,
-	* })
-	* ```
-	*/
-	mount(path, applicationHandler, options) {
-		let replaceRequest;
-		let optionHandler;
-		if (options) {
-			if (typeof options === "function") optionHandler = options;
-			else {
-				optionHandler = options.optionHandler;
-				if (options.replaceRequest === false) replaceRequest = (request) => request;
-				else replaceRequest = options.replaceRequest;
-			}
-		}
-		const getOptions = optionHandler ? (c) => {
-			const options2 = optionHandler(c);
-			return Array.isArray(options2) ? options2 : [options2];
-		} : (c) => {
-			let executionContext = void 0;
-			try {
-				executionContext = c.executionCtx;
-			} catch {}
-			return [c.env, executionContext];
-		};
-		replaceRequest ||= (() => {
-			const mergedPath = mergePath(this._basePath, path);
-			const pathPrefixLength = mergedPath === "/" ? 0 : mergedPath.length;
-			return (request) => {
-				const url = new URL(request.url);
-				url.pathname = this.getPath(request).slice(pathPrefixLength) || "/";
-				return new Request(url, request);
-			};
-		})();
-		const handler = async (c, next) => {
-			const res = await applicationHandler(replaceRequest(c.req.raw), ...getOptions(c));
-			if (res) return res;
-			await next();
-		};
-		this.#addRoute("ALL", mergePath(path, "*"), handler);
-		return this;
-	}
 	#addRoute(method, path, handler, baseRoutePath) {
+		const parts = handler[HANDLER_PARTS];
+		if (parts) {
+			parts.forEach((part) => this.#addRoute(method, path, part, baseRoutePath));
+			return;
+		}
 		path = mergePath(this._basePath, path);
 		const r = {
 			basePath: baseRoutePath !== void 0 ? mergePath(this._basePath, baseRoutePath) : this._basePath,
@@ -10008,8 +9640,9 @@ var Hono$1 = class _Hono {
 		this.routes.push(r);
 	}
 	#handleError(err, c) {
-		if (err instanceof Error) return this.errorHandler(err, c);
-		throw err;
+		const error = toError(err);
+		c.error = error;
+		return this.errorHandler(error, c);
 	}
 	#dispatch(request, executionCtx, env, method) {
 		if (method === "HEAD") return (async () => new Response(null, await this.#dispatch(request, executionCtx, env, "GET")))();
@@ -10020,7 +9653,8 @@ var Hono$1 = class _Hono {
 			matchResult,
 			env,
 			executionCtx,
-			notFoundHandler: this.#notFoundHandler
+			notFoundHandler: this.#notFoundHandler,
+			errorHandler: this.errorHandler
 		});
 		if (matchResult[0].length === 1) {
 			let res;
@@ -10044,111 +9678,93 @@ var Hono$1 = class _Hono {
 			}
 		})();
 	}
-	/**
-	* `.fetch()` will be entry point of your app.
-	*
-	* @see {@link https://hono.dev/docs/api/hono#fetch}
-	*
-	* @param {Request} request - request Object of request
-	* @param {Env} env - env Object
-	* @param {ExecutionContext} executionCtx - context of execution
-	* @returns {Response | Promise<Response>} response of request
-	*
-	*/
 	fetch = (request, ...rest) => {
 		return this.#dispatch(request, rest[1], rest[0], request.method);
 	};
-	/**
-	* `.request()` is a useful method for testing.
-	* You can pass a URL or pathname to send a GET request.
-	* app will return a Response object.
-	* ```ts
-	* test('GET /hello is ok', async () => {
-	*   const res = await app.request('/hello')
-	*   expect(res.status).toBe(200)
-	* })
-	* ```
-	* @see https://hono.dev/docs/api/hono#request
-	*/
 	request = (input, requestInit, Env, executionCtx) => {
 		if (input instanceof Request) return this.fetch(requestInit ? new Request(input, requestInit) : input, Env, executionCtx);
 		input = input.toString();
 		return this.fetch(new Request(/^https?:\/\//.test(input) ? input : `http://localhost${mergePath("/", input)}`, requestInit), Env, executionCtx);
 	};
-	/**
-	* `.fire()` automatically adds a global fetch event listener.
-	* This can be useful for environments that adhere to the Service Worker API, such as non-ES module Cloudflare Workers.
-	* @deprecated
-	* Use `fire` from `hono/service-worker` instead.
-	* ```ts
-	* import { Hono } from 'hono'
-	* import { fire } from 'hono/service-worker'
-	*
-	* const app = new Hono()
-	* // ...
-	* fire(app)
-	* ```
-	* @see https://hono.dev/docs/api/hono#fire
-	* @see https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API
-	* @see https://developers.cloudflare.com/workers/reference/migrate-to-module-workers/
-	*/
-	fire = () => {
-		addEventListener("fetch", (event) => {
-			event.respondWith(this.#dispatch(event.request, event, void 0, event.request.method));
-		});
-	};
 };
 //#endregion
 //#region node_modules/hono/dist/router/utils.js
-var createNullObject = () => /* @__PURE__ */ Object.create(null);
+const createNullObject = () => Object.create(null);
+const hasProtoParam = (path) => /\/:__proto__(?!\w)/.test(path);
+const checkOptionalParameter = (path) => {
+	if (path.charCodeAt(path.length - 1) !== 63 || !path.includes(":")) return null;
+	const segments = path.split("/");
+	const results = [];
+	let basePath = "";
+	segments.forEach((segment) => {
+		if (segment !== "" && !/\:/.test(segment)) basePath += "/" + segment;
+		else if (/\:/.test(segment)) {
+			if (segment.charCodeAt(segment.length - 1) === 63) {
+				if (basePath.endsWith("*")) throw new UnsupportedPathError(path);
+				if (results.length === 0 && basePath === "") results.push("/");
+				else results.push(basePath);
+				const optionalSegment = segment.slice(0, -1);
+				basePath += "/" + optionalSegment;
+				results.push(basePath);
+			} else basePath += "/" + segment;
+		}
+	});
+	return results.filter((v, i, a) => a.indexOf(v) === i);
+};
 //#endregion
 //#region node_modules/hono/dist/router/reg-exp-router/matcher.js
-var emptyParam = [];
+const emptyParam = [];
 function match(method, path) {
 	const matchers = this.buildAllMatchers();
-	const match2 = ((method2, path2) => {
-		const matcher = matchers[method2] || matchers["ALL"];
-		const staticMatch = matcher[2][path2];
+	const match = ((method, path) => {
+		const matcher = matchers[method] || matchers["ALL"];
+		const staticMatch = matcher[2][path];
 		if (staticMatch) return staticMatch;
-		const match3 = path2.match(matcher[0]);
-		if (!match3) return [[], emptyParam];
-		const index = match3.indexOf("", 1);
-		return [matcher[1][index], match3];
+		const match = path.match(matcher[0]);
+		if (!match) return [[], emptyParam];
+		const index = match.indexOf("", 1);
+		return [matcher[1][index], match];
 	});
-	this.match = match2;
-	return match2(method, path);
+	this.match = match;
+	return match(method, path);
 }
 //#endregion
 //#region node_modules/hono/dist/router/reg-exp-router/node.js
-var LABEL_REG_EXP_STR = "[^/]+";
-var TAIL_WILDCARD_REG_EXP_STR = "(?:|/.*)";
-var PATH_ERROR = /* @__PURE__ */ Symbol();
-var regExpMetaChars = /* @__PURE__ */ new Set(".\\+*[^]$()");
+const LABEL_REG_EXP_STR = "[^/]+";
+const ONLY_WILDCARD_REG_EXP_STR = "[^]*";
+const PREFIXED_WILDCARD_REG_EXP_STR = "[^/]*";
+const TAIL_WILDCARD_REG_EXP_STR = "(?:|/[^]*)";
+const PATH_ERROR = Symbol();
+const regExpMetaChars = /* @__PURE__ */ new Set(".\\+*[^]$()");
 function compareKey(a, b) {
 	if (a.length === 1) return b.length === 1 ? a < b ? -1 : 1 : -1;
 	if (b.length === 1) return 1;
-	if (a === ".*" || a === "(?:|/.*)") return b === "(?:|/.*)" ? -1 : 1;
-	else if (b === ".*" || b === "(?:|/.*)") return -1;
+	if (a === "[^]*" || a === "(?:|/[^]*)") return b === "[^]*" ? -1 : 1;
+	else if (b === "[^]*" || b === "(?:|/[^]*)") return -1;
 	if (a === "[^/]+") return 1;
 	else if (b === "[^/]+") return -1;
 	return a.length === b.length ? a < b ? -1 : 1 : b.length - a.length;
 }
-var Node$1 = class _Node {
+var Node$1 = class Node {
 	#index;
 	#varIndex;
 	#children = createNullObject();
-	insert(tokens, index, paramMap, context, isStatic) {
+	insert(tokens, index, paramMap, context, keys) {
 		let node = this;
 		for (let i = 0, len = tokens.length; i < len; i++) {
 			const token = tokens[i];
 			const pattern = token.length === 1 ? token === "*" ? i === len - 1 ? [
 				"",
 				"",
-				".*"
-			] : [
+				ONLY_WILDCARD_REG_EXP_STR
+			] : tokens[i + 1][0] !== "/" ? null : tokens[i - 1] === "/" ? [
 				"",
 				"",
 				LABEL_REG_EXP_STR
+			] : [
+				"",
+				"",
+				PREFIXED_WILDCARD_REG_EXP_STR
 			] : null : token === "/*" ? [
 				"",
 				"",
@@ -10159,33 +9775,36 @@ var Node$1 = class _Node {
 				const name = pattern[1];
 				let regexpStr = pattern[2] || "[^/]+";
 				if (name && pattern[2]) {
-					if (regexpStr === ".*") throw PATH_ERROR;
-					regexpStr = regexpStr.replace(/^\((?!\?:)(?=[^)]+\)$)/, "(?:");
+					if (regexpStr.startsWith("^")) throw PATH_ERROR;
+					if (new RegExp(regexpStr).test("")) throw PATH_ERROR;
+					regexpStr = regexpStr.replace(/^\((?!\?)(?=[^)]+\)$)/, "(?:");
 					if (/\((?!\?:)/.test(regexpStr)) throw PATH_ERROR;
 					if (regexpStr.length === 1 && regExpMetaChars.has(regexpStr)) throw PATH_ERROR;
 				}
+				keys.push(regexpStr);
 				nextNode = node.#children[regexpStr];
 				if (!nextNode) {
-					if (regexpStr !== ".*" && regexpStr !== "(?:|/.*)") {
-						for (const k in node.#children) if ((regexpStr.length > 1 || k.length > 1) && k !== ".*" && k !== "(?:|/.*)") throw PATH_ERROR;
+					if (regexpStr !== "[^]*" && (regexpStr !== "(?:|/[^]*)" || node.#children["[^/]*"])) {
+						for (const k in node.#children) if ((regexpStr.length > 1 || k.length > 1) && k !== "[^]*" && (k !== "(?:|/[^]*)" || regexpStr === "[^/]*")) throw PATH_ERROR;
 					}
-					nextNode = node.#children[regexpStr] = new _Node();
+					nextNode = node.#children[regexpStr] = new Node();
 				}
 				if (name !== "") {
 					nextNode.#varIndex ??= context.varIndex++;
 					paramMap.push([name, nextNode.#varIndex]);
 				}
 			} else {
+				keys.push(token);
 				nextNode = node.#children[token];
 				if (!nextNode) {
-					for (const k in node.#children) if (k.length > 1 && k !== ".*" && k !== "(?:|/.*)") throw PATH_ERROR;
-					nextNode = node.#children[token] = new _Node();
+					for (const k in node.#children) if (k.length > 1 && k !== "[^]*" && k !== "(?:|/[^]*)") throw PATH_ERROR;
+					nextNode = node.#children[token] = new Node();
 				}
 			}
 			node = nextNode;
 		}
 		if (node.#index !== void 0) throw PATH_ERROR;
-		node.#index = isStatic ? -1 : index;
+		node.#index = index;
 	}
 	buildRegExpStr() {
 		const strList = Object.keys(this.#children).sort(compareKey).map((k) => {
@@ -10207,8 +9826,14 @@ var Trie = class {
 	#index = 0;
 	paths = createNullObject();
 	insert(path, isStatic) {
+		const keys = [];
 		if (isStatic) {
-			this.#root.insert(path.split(""), 0, [], this.#context, true);
+			this.#root.insert(path.split(""), -1, [], this.#context, keys);
+			this.paths[path] = [
+				-1,
+				[],
+				keys
+			];
 			return;
 		}
 		const paramAssoc = [];
@@ -10216,7 +9841,7 @@ var Trie = class {
 		let markedPath = path;
 		for (let i = 0;;) {
 			let replaced = false;
-			markedPath = markedPath.replace(/\{[^}]+\}/g, (m) => {
+			markedPath = markedPath.replace(/\{(?:\{[\d,]+\}|[^}])+\}/g, (m) => {
 				const mark = `@\\${i}`;
 				groups[i] = [mark, m];
 				i++;
@@ -10225,7 +9850,7 @@ var Trie = class {
 			});
 			if (!replaced) break;
 		}
-		const tokens = markedPath.match(/(?::[^\/]+)|(?:\/\*$)|./g) || [];
+		const tokens = markedPath.match(/(?::[^\/]+)|(?:\/\*$)|./gs) || [];
 		for (let i = groups.length - 1; i >= 0; i--) {
 			const [mark] = groups[i];
 			for (let j = tokens.length - 1; j >= 0; j--) if (tokens[j].indexOf(mark) !== -1) {
@@ -10233,8 +9858,12 @@ var Trie = class {
 				break;
 			}
 		}
-		this.#root.insert(tokens, this.#index, paramAssoc, this.#context, false);
-		this.paths[path] = [this.#index++, paramAssoc];
+		this.#root.insert(tokens, this.#index, paramAssoc, this.#context, keys);
+		this.paths[path] = [
+			this.#index++,
+			paramAssoc,
+			keys
+		];
 	}
 	buildRegExp() {
 		let regexp = this.#root.buildRegExpStr();
@@ -10266,21 +9895,21 @@ var Trie = class {
 };
 //#endregion
 //#region node_modules/hono/dist/router/reg-exp-router/router.js
-var wildcardRegExpCache = createNullObject();
-function buildWildcardRegExp(path) {
-	return wildcardRegExpCache[path] ??= new RegExp(`^${path.replace(/\/:[^/{}]+(?:\{\[\^\/]\+})?(?=[/{]|$)|\/?\*$|([.\\+*[^\]$()?{}|])/g, (match2, metaChar) => metaChar ? `\\${metaChar}` : match2 === "/*" ? TAIL_WILDCARD_REG_EXP_STR : match2 === "*" ? ".*" : `/:${LABEL_REG_EXP_STR}`)}$`);
+function endsWithWildcard(keys) {
+	const tail = keys[keys.length - 1];
+	return tail === "[^]*" || tail === "(?:|/[^]*)";
 }
-function findMiddleware(middleware, path) {
-	for (const k of Object.keys(middleware).sort((a, b) => b.length - a.length)) if (buildWildcardRegExp(k).test(path)) return [...middleware[k]];
+function covers$1(wildcard, target) {
+	const last = wildcard.length - 1;
+	for (let i = 0; i < last; i++) if (wildcard[i] !== target[i]) return i === last - 1 && wildcard[i] === "[^/]*" && target.length === i;
+	return wildcard[last] === "[^]*" || target.length === last || target[last] === "/";
 }
 var RegExpRouter = class {
 	name = "RegExpRouter";
-	#middleware;
-	#routes;
+	#handlers;
 	#tries;
 	constructor() {
-		this.#middleware = { ["ALL"]: createNullObject() };
-		this.#routes = { ["ALL"]: createNullObject() };
+		this.#handlers = { ["ALL"]: [] };
 		this.#tries = { ["ALL"]: new Trie() };
 	}
 	#insertPath(method, path) {
@@ -10291,65 +9920,54 @@ var RegExpRouter = class {
 		}
 	}
 	add(method, path, handler) {
-		const middleware = this.#middleware;
-		const routes = this.#routes;
-		if (!middleware) throw new Error(MESSAGE_MATCHER_IS_ALREADY_BUILT);
-		if (!middleware[method]) {
-			this.#tries[method] = new Trie();
-			for (const handlerMap of [middleware, routes]) {
-				handlerMap[method] = createNullObject();
-				for (const p in handlerMap["ALL"]) {
-					handlerMap[method][p] = [...handlerMap["ALL"][p]];
-					this.#insertPath(method, p);
-				}
-			}
+		const handlers = this.#handlers;
+		if (!handlers) throw new Error(MESSAGE_MATCHER_IS_ALREADY_BUILT);
+		if (hasProtoParam(path)) throw new UnsupportedPathError(path);
+		const tries = this.#tries;
+		if (!handlers[method]) {
+			tries[method] = new Trie();
+			handlers[method] = [...handlers["ALL"]];
+			for (const p in tries["ALL"].paths) this.#insertPath(method, p);
 		}
 		if (path === "/*") path = "*";
-		const methods = method === "ALL" ? Object.keys(middleware) : [method];
-		if (/\*$/.test(path)) {
-			const re = buildWildcardRegExp(path);
-			for (const m of methods) if (!middleware[m][path]) {
-				this.#insertPath(m, path);
-				middleware[m][path] = findMiddleware(middleware[m], path) || findMiddleware(middleware["ALL"], path) || [];
-			}
-			for (const handlerMap of [middleware, routes]) for (const m of methods) for (const p in handlerMap[m]) re.test(p) && handlerMap[m][p].push([handler, path]);
-			return;
-		}
+		const methods = method === "ALL" ? Object.keys(handlers) : [method];
 		const paths = checkOptionalParameter(path) || [path];
-		for (const path2 of paths) for (const m of methods) {
-			if (!routes[m][path2]) {
-				this.#insertPath(m, path2);
-				routes[m][path2] = findMiddleware(middleware[m], path2) || findMiddleware(middleware["ALL"], path2) || [];
-			}
-			routes[m][path2].push([handler, path2]);
+		for (const path of paths) for (const m of methods) {
+			if (!tries[m].paths[path]) this.#insertPath(m, path);
+			handlers[m].push([handler, path]);
 		}
 	}
 	match = match;
 	buildAllMatchers() {
 		const matchers = createNullObject();
-		for (const method of Object.keys(this.#routes)) matchers[method] = this.#buildMatcher(method);
-		this.#middleware = this.#routes = this.#tries = void 0;
-		wildcardRegExpCache = createNullObject();
+		for (const method of Object.keys(this.#handlers)) matchers[method] = this.#buildMatcher(method);
+		this.#handlers = this.#tries = void 0;
 		return matchers;
 	}
 	#buildMatcher(method) {
-		const middleware = this.#middleware[method];
-		const routes = this.#routes[method];
+		const handlers = this.#handlers[method];
 		const trie = this.#tries[method];
 		const staticMap = createNullObject();
 		const handlerData = [];
 		const [regexp, indexReplacementMap, paramReplacementMap] = trie.buildRegExp();
-		for (const r of [middleware, routes]) for (const path in r) {
-			const handlers = r[path];
-			const pathData = trie.paths[path];
-			if (!pathData) {
-				staticMap[path] = [handlers.map(([h]) => [h, createNullObject()]), emptyParam];
-				continue;
-			}
-			handlerData[pathData[0]] = handlers.map(([h, handlerPath]) => [h, trie.paths[handlerPath][1].reduceRight((map, [key], i) => {
-				map[key] = paramReplacementMap[pathData[1][i][1]];
+		const own = createNullObject();
+		const entries = handlers.map(([h, p], i) => {
+			(own[p] ??= []).push(i);
+			return [h, trie.paths[p][1].reduceRight((map, [key, varIndex]) => {
+				map[key] = paramReplacementMap[varIndex];
 				return map;
-			}, createNullObject())]);
+			}, createNullObject())];
+		});
+		const wildcards = Object.keys(own).filter((p) => endsWithWildcard(trie.paths[p][2]));
+		for (const path in trie.paths) {
+			const [index, , keys] = trie.paths[path];
+			const indexes = [...own[path]];
+			for (const p of wildcards) if (p !== path && covers$1(trie.paths[p][2], keys)) indexes.push(...own[p]);
+			const data = indexes.sort((a, b) => a - b).map((i) => entries[i]);
+			if (index === -1) {
+				const last = Math.max(-1, ...data.flatMap(([, map]) => Object.values(map)));
+				staticMap[path] = [data, last === -1 ? emptyParam : path.match(regexp).slice(0, last + 1)];
+			} else handlerData[index] = data;
 		}
 		return [
 			regexp,
@@ -10385,7 +10003,7 @@ var SmartRouter = class {
 		for (; i < len; i++) {
 			const router = routers[i];
 			try {
-				for (let i2 = 0, len2 = routes.length; i2 < len2; i2++) router.add(...routes[i2]);
+				for (let i = 0, len = routes.length; i < len; i++) router.add(...routes[i]);
 				res = router.match(method, path);
 			} catch (e) {
 				if (e instanceof UnsupportedPathError) continue;
@@ -10407,9 +10025,9 @@ var SmartRouter = class {
 };
 //#endregion
 //#region node_modules/hono/dist/router/trie-router/node.js
-var emptyParams = createNullObject();
-var order = 0;
-var Node = class _Node {
+const emptyParams = createNullObject();
+let order = 0;
+var Node = class Node {
 	#methods = [];
 	#children = createNullObject();
 	#patterns = [];
@@ -10422,10 +10040,10 @@ var Node = class _Node {
 		let i = 0;
 		for (const p of parts) {
 			const nextP = parts[++i];
-			const pattern = getPattern(p, nextP) || (nextP === void 0 && p && p.indexOf("*") === p.length - 1 ? p : null);
+			const pattern = getPattern(p, nextP) || (p && p.indexOf("*") === p.length - 1 ? p : null);
 			const isParam = Array.isArray(pattern);
 			const key = isParam ? pattern[0] : pattern || p;
-			const child = curNode.#children[key] ||= new _Node();
+			const child = curNode.#children[key] ||= new Node();
 			if (pattern && !child.#pattern) {
 				child.#pattern = pattern;
 				curNode.#patterns.push(child);
@@ -10433,11 +10051,13 @@ var Node = class _Node {
 			curNode = child;
 			if (isParam) possibleKeys.add(pattern[1]);
 		}
-		curNode.#methods.push({ [method]: {
+		const methodMap = createNullObject();
+		methodMap[method] = {
 			handler,
 			possibleKeys: [...possibleKeys],
 			score: ++order
-		} });
+		};
+		curNode.#methods.push(methodMap);
 	}
 	#pushHandlerSets(handlerSets, node, method, nodeParams, params) {
 		for (let i = 0, len = node.#methods.length; i < len; i++) {
@@ -10446,9 +10066,9 @@ var Node = class _Node {
 			if (handlerSet) {
 				handlerSet.params = createNullObject();
 				handlerSets.push(handlerSet);
-				for (let i2 = 0, len2 = handlerSet.possibleKeys.length; i2 < len2; i2++) {
-					const key = handlerSet.possibleKeys[i2];
-					handlerSet.params[key] = params?.[key] && !i2 ? params[key] : nodeParams[key] ?? params?.[key];
+				for (let i = 0, len = handlerSet.possibleKeys.length; i < len; i++) {
+					const key = handlerSet.possibleKeys[i];
+					handlerSet.params[key] = params?.[key] && !i ? params[key] : nodeParams[key] ?? params?.[key];
 				}
 			}
 		}
@@ -10468,7 +10088,7 @@ var Node = class _Node {
 			for (let j = 0, len2 = curNodes.length; j < len2; j++) {
 				const node = curNodes[j];
 				const nextNode = node.#children[part];
-				if (nextNode) {
+				if (nextNode && nextNode.#pattern === void 0) {
 					nextNode.#params = node.#params;
 					if (isLast) {
 						if (nextNode.#children["*"]) this.#pushHandlerSets(handlerSets, nextNode.#children["*"], method, node.#params);
@@ -10481,7 +10101,8 @@ var Node = class _Node {
 					if (typeof pattern === "string") {
 						if (pattern === "*" || part.startsWith(pattern.slice(0, -1))) {
 							this.#pushHandlerSets(handlerSets, child, method, node.#params);
-							if (pattern === "*") {
+							if (pattern !== "*" || part !== "") {
+								if (isLast && child.#children["*"]) this.#pushHandlerSets(handlerSets, child.#children["*"], method, node.#params);
 								child.#params = params;
 								tempNodes.push(child);
 							}
@@ -10502,7 +10123,7 @@ var Node = class _Node {
 						const restPathString = path.slice(partOffsets[i]);
 						const m = matcher.exec(restPathString);
 						if (m) {
-							params[name] = m[0];
+							if (!Object.hasOwn(params, name)) params[name] = m[0];
 							this.#pushHandlerSets(handlerSets, child, method, node.#params, params);
 							if (m[0].length === restPathString.length && child.#children["*"]) this.#pushHandlerSets(handlerSets, child.#children["*"], method, node.#params, params);
 							for (const _ in child.#children) {
@@ -10515,7 +10136,7 @@ var Node = class _Node {
 						}
 					}
 					if (matcher === true || matcher.test(part)) {
-						params[name] = part;
+						if (!Object.hasOwn(params, name)) params[name] = part;
 						if (isLast) {
 							this.#pushHandlerSets(handlerSets, child, method, params, node.#params);
 							if (child.#children["*"]) this.#pushHandlerSets(handlerSets, child.#children["*"], method, params, node.#params);
@@ -10541,6 +10162,7 @@ var TrieRouter = class {
 	name = "TrieRouter";
 	#node = new Node();
 	add(method, path, handler) {
+		if (hasProtoParam(path)) throw new UnsupportedPathError(path);
 		for (const result of checkOptionalParameter(path) || [path]) this.#node.insert(method, result, handler);
 	}
 	match(method, path) {
@@ -10550,11 +10172,6 @@ var TrieRouter = class {
 //#endregion
 //#region node_modules/hono/dist/hono.js
 var Hono = class extends Hono$1 {
-	/**
-	* Creates an instance of the Hono class.
-	*
-	* @param options - Optional configuration options for the Hono instance.
-	*/
 	constructor(options = {}) {
 		super(options);
 		this.router = options.router ?? new SmartRouter({ routers: [new RegExpRouter(), new TrieRouter()] });
@@ -11474,6 +11091,9 @@ async function serveFile(req, res, f, log) {
 	const end = range ? range.end : size - 1;
 	const headers = {
 		"Accept-Ranges": "bytes",
+		"Access-Control-Allow-Origin": "*",
+		"Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+		"Cache-Control": "no-store",
 		"Content-Type": TYPES[extname(path).toLowerCase()] ?? "application/octet-stream",
 		"Content-Length": end - start + 1,
 		...range && { "Content-Range": `bytes ${start}-${end}/${size}` }
@@ -11887,6 +11507,7 @@ function buildStreams({ items, local, type, season, episode, grabsLeft, dailyLim
 			packLabel(info, it.files),
 			status
 		].filter(Boolean);
+		const url = playUrl(it.hebitsId);
 		rows.push({
 			sort: [
 				here ? here.progress >= 1 ? 0 : 1 : blocked ? 3 : 2,
@@ -11898,9 +11519,9 @@ function buildStreams({ items, local, type, season, episode, grabsLeft, dailyLim
 			stream: {
 				name: `🏠 Hebits\n${RES_LABEL[res]}`,
 				description: lines.join("\n"),
-				url: playUrl(it.hebitsId),
+				url,
 				behaviorHints: {
-					notWebReady: true,
+					notWebReady: !url.startsWith("https://"),
 					bingeGroup: `hebits-${it.hebitsId}`,
 					...it.title && { filename: it.title }
 				}
@@ -12595,6 +12216,17 @@ var Notifier = class {
 	}
 };
 //#endregion
+//#region src/public-url.ts
+function parsePublicUrl(configured) {
+	if (!configured) return void 0;
+	const url = new URL(configured);
+	if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("HEBITS_PUBLIC_URL must be an HTTPS base URL without credentials, query or fragment");
+	return url.href.replace(/\/+$/, "");
+}
+function addonBaseUrl(publicUrl, host, token) {
+	return `${publicUrl || `http://${host}`}/${token}`;
+}
+//#endregion
 //#region src/qbit.ts
 var QBit = class {
 	base;
@@ -12844,6 +12476,7 @@ const VERSION = "3.0.0";
 //#region src/server.ts
 const log = (...a) => console.log((/* @__PURE__ */ new Date()).toISOString(), ...a);
 const cfg = loadConfig();
+const publicUrl = parsePublicUrl(process.env.HEBITS_PUBLIC_URL);
 const store = new Store(CONFIG_DIR, cfg.timezone, (m) => log(m));
 const hebits = makeHebits(cfg);
 const qbit = new QBit(cfg);
@@ -12965,7 +12598,7 @@ app.all("*", async (c) => {
 	const url = new URL(c.req.url);
 	const [, token, ...rest] = url.pathname.split("/");
 	if (!tokenOk(token)) return json(c, 404, { error: "not found" });
-	const baseUrl = `http://${c.req.header("host")}/${token}`;
+	const baseUrl = addonBaseUrl(publicUrl, c.req.header("host"), cfg.token);
 	const route = rest.join("/");
 	const { incoming, outgoing } = c.env;
 	let usedRaw = false;
@@ -13106,7 +12739,7 @@ const fetchWithRawHead = async (request, env, ctx) => {
 };
 serve({
 	fetch: fetchWithRawHead,
-	hostname: "0.0.0.0",
+	hostname: process.env.HEBITS_BIND_ADDRESS || "0.0.0.0",
 	port: cfg.port
 }, () => log(`hebits addon v${VERSION} listening on :${cfg.port}`)).on("error", (err) => {
 	if (err.code === "EADDRINUSE") {

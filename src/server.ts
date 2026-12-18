@@ -20,6 +20,7 @@ import { HomeLibrary } from './home';
 import { parseHebitsId } from './library';
 import { Notifier } from './notify';
 import { makePlayer } from './play';
+import { addonBaseUrl, parsePublicUrl } from './public-url';
 import { QBit } from './qbit';
 import { parseFindId } from './search';
 import { Store } from './store';
@@ -29,6 +30,7 @@ import { VERSION } from './version';
 const log = (...a: unknown[]): void => console.log(new Date().toISOString(), ...a);
 
 const cfg = loadConfig();
+const publicUrl = parsePublicUrl(process.env.HEBITS_PUBLIC_URL);
 const store = new Store(CONFIG_DIR, cfg.timezone, (m) => log(m));
 // The cookie MUST be a provider, never a bound string - see hebits.ts's makeHebits() for
 // why (a paste through /cookie must take effect on the very next call, not the next
@@ -177,7 +179,7 @@ app.all('*', async (c) => {
   const url = new URL(c.req.url);
   const [, token, ...rest] = url.pathname.split('/');
   if (!tokenOk(token)) return json(c, 404, { error: 'not found' });
-  const baseUrl = `http://${c.req.header('host')}/${token}`;
+  const baseUrl = addonBaseUrl(publicUrl, c.req.header('host'), cfg.token);
   const route = rest.join('/');
   const { incoming, outgoing } = c.env;
   // Set once a handler starts writing straight to the raw node response (poster/play),
@@ -254,7 +256,9 @@ app.all('*', async (c) => {
     // stream's own text during an outage.
     if (route === 'play/error/0/0') {
       const state = health.hebitsLogin;
-      throw new UserError(`Hebits search failed - ${state in FAILURE_HINT ? FAILURE_HINT[state as HebitsFailure] : 'see the warning text in the stream list.'}`);
+      throw new UserError(
+        `Hebits search failed - ${state in FAILURE_HINT ? FAILURE_HINT[state as HebitsFailure] : 'see the warning text in the stream list.'}`,
+      );
     }
 
     m = route.match(/^play\/(\d+)\/(\d+)\/(\d+)$/);
@@ -393,7 +397,7 @@ const fetchWithRawHead: typeof app.fetch = async (request, env, ctx) => {
   return res.headers.get(ALREADY_SENT_HEADER) ? RESPONSE_ALREADY_SENT : res;
 };
 
-const server = serve({ fetch: fetchWithRawHead, hostname: '0.0.0.0', port: cfg.port }, () =>
+const server = serve({ fetch: fetchWithRawHead, hostname: process.env.HEBITS_BIND_ADDRESS || '0.0.0.0', port: cfg.port }, () =>
   log(`hebits addon v${VERSION} listening on :${cfg.port}`),
 );
 

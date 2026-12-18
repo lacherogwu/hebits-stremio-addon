@@ -71,7 +71,7 @@ export interface StremioStream {
   description: string;
   url: string;
   behaviorHints: {
-    notWebReady: true;
+    notWebReady: boolean;
     bingeGroup: string;
     filename?: string;
   };
@@ -135,6 +135,7 @@ export function buildStreams({
       status,
     ].filter(Boolean);
 
+    const url = playUrl(it.hebitsId);
     rows.push({
       sort: [
         here ? (here.progress >= 1 ? 0 : 1) : blocked ? 3 : 2,
@@ -146,9 +147,9 @@ export function buildStreams({
       stream: {
         name: `🏠 Hebits\n${RES_LABEL[res]}`,
         description: lines.join('\n'),
-        url: playUrl(it.hebitsId),
+        url,
         behaviorHints: {
-          notWebReady: true,
+          notWebReady: !url.startsWith('https://'),
           bingeGroup: `hebits-${it.hebitsId}`,
           ...(it.title && { filename: it.title }),
         },
