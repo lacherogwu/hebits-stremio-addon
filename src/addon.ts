@@ -5,8 +5,8 @@ import { FAILURE_HINT, failureKind } from './health';
 import { hebitsKey } from './hebits';
 import type { HomeEntry } from './home';
 import { type IdentityQBit, IdentityResolver, normalizeTitle, type ReleaseItem } from './identity';
-import { type CatalogMeta, catalogMetas, type FullMeta, kindOf, matchesSearch, metaFor, parseHebitsId } from './library';
-import { type Episode, pickFile, seasonInfo } from './parse';
+import { type CatalogMeta, catalogMetas, type FullMeta, kindOf, matchesSearch, metaFor, parseHebitsId, seriesGroups } from './library';
+import { type Episode, pickFile, seasonInfo, showName } from './parse';
 import { type CachedItem, type FocusQBit, focusOn, type PlayStore } from './play';
 import { findMeta, groupResults, itemsFor, type ParsedFindId, type SearchCatalogMeta, type SearchExtra, type SearchMeta } from './search';
 import type { DailyLimitConfig, StoreData } from './store';
@@ -116,7 +116,7 @@ export type MediaType = 'movie' | 'series';
 // cover - all a release-name lookup promises), plus the fields play.ts wants at grab time
 // when a full HebitsTorrent is what arrived. For a ReleaseItem those stay undefined: the
 // same "nothing known" a cache miss gives, never a wrong size or a phantom 0 seeders.
-type RememberedItem = ReleaseItem & Partial<Pick<HebitsTorrent, 'size' | 'fileCount' | 'seeders'>>;
+type RememberedItem = ReleaseItem & Partial<Pick<HebitsTorrent, 'size' | 'fileCount' | 'seeders' | 'uploadedAt'>>;
 
 export function makeAddon({
   cfg,
@@ -185,6 +185,7 @@ export function makeAddon({
     files: it.fileCount,
     cover: it.cover,
     seeders: it.seeders,
+    uploadedAt: it.uploadedAt,
   });
 
   // ...and it expires, like lib/jackett.js's cache did. play.ts's no-seeders guard reads
@@ -485,10 +486,11 @@ export function makeAddon({
   // Recover an IMDb id from a release name. Works for most English releases; Israeli
   // titles with no IMDb entry stay unidentified, which no source could fix.
   const cinemetaSearchCache = new Map<string, string | undefined>();
-  async function cinemetaSearch(name: string): Promise<string | undefined> {
-    if (cinemetaSearchCache.has(name)) return cinemetaSearchCache.get(name);
+  async function cinemetaSearch(name: string, mediaType?: MediaType): Promise<string | undefined> {
+    const key = `${mediaType ?? 'any'}/${name}`;
+    if (cinemetaSearchCache.has(key)) return cinemetaSearchCache.get(key);
     let imdb: string | undefined;
-    for (const type of ['series', 'movie']) {
+    for (const type of mediaType ? [mediaType] : ['series', 'movie']) {
       const url = `${CINEMETA}/catalog/${type}/top/search=${encodeURIComponent(name)}.json`;
       const body = await doFetch(url, { signal: AbortSignal.timeout(10_000) })
         .then((r): Promise<unknown> => (r.ok ? r.json() : Promise.resolve(null)))
@@ -497,7 +499,7 @@ export function makeAddon({
       if (imdb?.startsWith('tt')) break;
       imdb = undefined;
     }
-    cinemetaSearchCache.set(name, imdb);
+    cinemetaSearchCache.set(key, imdb);
     return imdb;
   }
 
@@ -517,10 +519,33 @@ export function makeAddon({
   async function handleMeta(rawId: string, baseUrl: string): Promise<FullMeta | null> {
     const ref = parseHebitsId(rawId);
     if (!ref) return null;
-    const entry = (await libraryEntries()).find((e) => e.hash === ref.hash);
+    const entries = await libraryEntries();
+    const entry = entries.find((e) => e.hash === ref.hash);
     if (!entry) return null;
     const extra = entry.imdb ? await cinemeta(kindOf(entry), entry.imdb) : undefined;
-    return metaFor(entry, { posterUrl: posterUrl(baseUrl), extra });
+    const group = kindOf(entry) === 'series' ? seriesGroups(entries).find((row) => row.includes(entry)) : undefined;
+    // A single title lookup supplies the same upload dates as search. Local files
+    // remain authoritative even when the tracker is unavailable.
+    const ids = group?.flatMap((e) => (e.hebitsId ? [e.hebitsId] : [])) ?? [];
+    if (ids.length && !ids.some((id) => cachedItem(id)?.uploadedAt)) {
+      await browse({ query: showName(entry.name) }).catch(() => []);
+    }
+    return metaFor(entry, {
+      posterUrl: posterUrl(baseUrl),
+      extra,
+      group,
+      releaseFor: (source) => {
+        const id = source.hebitsId;
+        if (!id) return {};
+        const item = cachedItem(id);
+        const saved = store.torrent(id);
+        return {
+          thumbnail: covers.get(id) || saved?.cover ? `${baseUrl}/poster/${id}` : undefined,
+          overview: item?.title ?? saved?.name,
+          released: item?.uploadedAt?.getTime(),
+        };
+      },
+    });
   }
 
   async function handleLibraryStream(type: MediaType, rawId: string, baseUrl: string): Promise<AddonStream[]> {
@@ -553,10 +578,10 @@ export function makeAddon({
 
   async function handlePoster(res: PosterResponse, ref: string): Promise<void> {
     const entry = /^\d+$/.test(ref) ? undefined : await home.byHash(ref.toLowerCase());
+    if (entry) await identity.resolve(entry).catch(() => entry);
     const hebitsId = entry?.hebitsId || (/^\d+$/.test(ref) ? ref : undefined);
-    // A miss here means "no poster", exactly as the old cache reach-in's miss did: nothing
-    // is fetched to fill it, and no other cover stands in.
-    const cover = hebitsId ? covers.get(hebitsId) : undefined;
+    // The in-memory search cache is empty after a restart. Grabs retain their cover on disk.
+    const cover = hebitsId ? (covers.get(hebitsId) ?? store.torrent(hebitsId)?.cover) : undefined;
     if (cover) {
       const r = await doFetch(cover, { signal: AbortSignal.timeout(15_000) }).catch(() => null);
       if (r?.ok) {

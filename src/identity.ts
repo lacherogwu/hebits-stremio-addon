@@ -6,7 +6,8 @@
 // back to qBittorrent as tags, so a given torrent is looked up at most once, ever.
 import type { HebitsTorrent } from 'hebits-client';
 import { hebitsKey } from './hebits';
-import { showName } from './parse';
+import { kindOf } from './library';
+import { type FileEntry, showName } from './parse';
 import type { IdentityCacheEntry } from './store';
 import { buildTags } from './tags';
 
@@ -36,6 +37,7 @@ export function nextTryAt(attempts: number, now: number): number {
 // A qBittorrent torrent as this module sees it: its hash, its release name, and whatever
 // identity is already known.
 export interface IdentityEntry {
+  files?: FileEntry[];
   hash: string;
   name: string;
   hebitsId?: string;
@@ -57,7 +59,7 @@ export interface IdentityQBit {
 export interface IdentityDeps {
   hebits: IdentityHebits;
   qbit: IdentityQBit;
-  cinemetaSearch: (name: string) => Promise<string | undefined>;
+  cinemetaSearch: (name: string, type?: 'series' | 'movie') => Promise<string | undefined>;
   cache: Record<string, IdentityCacheEntry>;
   save: () => void;
   log?: (message: string) => void;
@@ -67,7 +69,7 @@ export interface IdentityDeps {
 export class IdentityResolver {
   hebits: IdentityHebits;
   qbit: IdentityQBit;
-  cinemetaSearch: (name: string) => Promise<string | undefined>;
+  cinemetaSearch: (name: string, type?: 'series' | 'movie') => Promise<string | undefined>;
   cache: Record<string, IdentityCacheEntry>;
   save: () => void;
   log: (message: string) => void;
@@ -115,7 +117,7 @@ export class IdentityResolver {
 
     if (!found.imdb && !entry.imdb) {
       try {
-        const imdb = await this.cinemetaSearch(showName(entry.name));
+        const imdb = await this.cinemetaSearch(showName(entry.name), entry.files?.length ? kindOf({ files: entry.files }) : undefined);
         if (imdb) found.imdb = imdb;
       } catch (e) {
         this.log(`identity cinemeta ${entry.hash}: ${(e as Error).message}`);

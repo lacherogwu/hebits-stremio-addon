@@ -583,3 +583,61 @@ test('what the tracker said about a torrent expires, so a stale "no seeders" can
   expect(addon.cachedItem('102')).toBeUndefined();
   expect(addon.cachedItem('101')).toBeUndefined();
 });
+
+test('home posters survive a cold search cache and episode artwork follows episode numbers', async () => {
+  const cover = 'https://img.hebits.net/103.png';
+  const { addon } = harness({
+    entries: [packAtHome],
+    torrents: { '103': { cover, hash: packAtHome.hash } },
+    responses: {
+      [cover]: () => new Response(PNG, { headers: { 'content-type': 'image/png' } }),
+      'https://v3-cinemeta.strem.io/meta/series/tt123.json': () =>
+        Response.json({
+          meta: {
+            videos: [
+              { season: 1, episode: 2, title: 'Second', overview: 'Story', thumbnail: 'https://example.org/2.jpg', released: '2025-01-02' },
+            ],
+          },
+        }),
+    },
+  });
+  const res = new RecordingResponse();
+  await addon.handlePoster(res, packAtHome.hash);
+  expect(res.body).toEqual(PNG);
+  const meta = await addon.handleMeta('hebits:h:' + packAtHome.hash, BASE);
+  expect(meta?.videos?.[1]).toMatchObject({
+    title: 'Second',
+    overview: 'Story',
+    thumbnail: 'https://example.org/2.jpg',
+    released: '2025-01-02T00:00:00.000Z',
+  });
+});
+
+test('a series missing from Cinemeta cannot inherit a movie match', async () => {
+  const { addon, fetched } = harness({ entries: [unknownTorrent] });
+  await addon.handleCatalog('series', undefined, BASE);
+  expect(fetched).toEqual(['https://v3-cinemeta.strem.io/catalog/series/top/search=Unknown%20Israeli%20Show.json']);
+});
+
+test('home series reuse upload dates and covers across a pack when Cinemeta misses', async () => {
+  const { addon } = harness({
+    entries: [packAtHome],
+    tracker: [s01pack],
+    torrents: { '103': { cover: 'https://img.hebits.net/103.png' } },
+  });
+  const meta = await addon.handleMeta('hebits:h:' + packAtHome.hash, BASE);
+  expect(meta?.videos?.map((v) => v.thumbnail)).toEqual([BASE + '/poster/103', BASE + '/poster/103']);
+  expect(meta?.videos?.[0]?.released).toBe(s01pack.uploadedAt.toISOString());
+});
+
+test('offline series retain local episode links and stored artwork', async () => {
+  const { addon } = harness({
+    entries: [packAtHome],
+    tracker: () => {
+      throw new Error('offline');
+    },
+    torrents: { '103': { cover: 'https://img.hebits.net/103.png' } },
+  });
+  const meta = await addon.handleMeta('hebits:h:' + packAtHome.hash, BASE);
+  expect(meta?.videos?.[1]).toMatchObject({ id: 'hebits:h:' + packAtHome.hash + ':1:2', thumbnail: BASE + '/poster/103' });
+});

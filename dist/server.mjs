@@ -10946,6 +10946,145 @@ function showName(torrentName) {
 	return (cut > 0 ? torrentName.slice(0, cut) : torrentName).replace(/[._]+/g, " ").trim() || torrentName;
 }
 //#endregion
+//#region src/library.ts
+const RES_LABEL$1 = {
+	2160: "4K",
+	1080: "1080p",
+	720: "720p",
+	480: "SD"
+};
+const libraryId = (entry) => `hebits:h:${entry.hash}`;
+function parseHebitsId(id) {
+	let decoded;
+	try {
+		decoded = decodeURIComponent(id);
+	} catch {
+		return null;
+	}
+	const m = decoded.match(/^hebits:h:([0-9a-f]{40}|[0-9a-f]{64})(?::(\d+):(\d+))?$/i);
+	if (!m) return null;
+	const [, hash, season, episode] = m;
+	if (hash === void 0) return null;
+	return {
+		hash: hash.toLowerCase(),
+		season: season ? +season : void 0,
+		episode: episode ? +episode : void 0
+	};
+}
+function kindOf(entry) {
+	return videoFiles(entry.files).some((f) => episodeOf(f.path)) ? "series" : "movie";
+}
+function episodes(entry) {
+	const seen = /* @__PURE__ */ new Map();
+	for (const f of videoFiles(entry.files)) {
+		const ep = episodeOf(f.path);
+		const key = ep && `${ep.season}:${ep.episode}`;
+		if (key && !seen.has(key)) seen.set(key, ep);
+	}
+	return [...seen.values()].sort((a, b) => a.season - b.season || a.episode - b.episode);
+}
+function statusLine(progress) {
+	if (progress === void 0) return "";
+	return progress >= 1 ? "▶️ Ready at home" : `⏬ Downloading ${(progress * 100).toFixed(0)}%`;
+}
+function displayName(entry) {
+	const res = RES_LABEL$1[resolution(entry.name)];
+	return `${showName(entry.name)}${res ? ` (${res})` : ""}`;
+}
+function seriesGroups(entries) {
+	const groups = /* @__PURE__ */ new Map();
+	const titles = entries.filter((e) => kindOf(e) === "series").map((entry) => {
+		const title = showName(entry.name).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+		const year = entry.name.match(/\b(?:19|20)\d{2}\b/)?.[0] ?? "";
+		return {
+			entry,
+			key: title ? title + ":" + year : entry.hash
+		};
+	});
+	const known = /* @__PURE__ */ new Map();
+	for (const { entry, key } of titles) if (entry.imdb) known.set(key, known.has(key) && known.get(key) !== entry.imdb ? null : entry.imdb);
+	for (const { entry, key } of titles) {
+		const id = entry.imdb || known.get(key) || key;
+		const group = groups.get(id) ?? [];
+		group.push(entry);
+		groups.set(id, group);
+	}
+	return [...groups.values()].map((group) => group.sort((a, b) => Number(Boolean(b.imdb)) - Number(Boolean(a.imdb)) || a.hash.localeCompare(b.hash)));
+}
+function catalogMetas(entries, type, { posterUrl }) {
+	return (type === "series" ? seriesGroups(entries) : entries.filter((e) => kindOf(e) === type).map((e) => [e])).map((group) => {
+		const e = group[0];
+		if (group.length === 1) return e;
+		return {
+			...e,
+			name: showName(e.name),
+			progress: void 0
+		};
+	}).sort((a, b) => displayName(a).localeCompare(displayName(b))).map((e) => ({
+		id: libraryId(e),
+		type,
+		name: displayName(e),
+		poster: posterUrl(e),
+		posterShape: "poster",
+		description: [e.name, statusLine(e.progress)].filter(Boolean).join("\n")
+	}));
+}
+function metaFor(entry, { posterUrl, extra, group = [entry], releaseFor }) {
+	const type = kindOf(entry);
+	const meta = {
+		id: libraryId(entry),
+		type,
+		name: group.length > 1 ? showName(entry.name) : displayName(entry),
+		poster: posterUrl(entry) ?? extra?.poster,
+		posterShape: "poster",
+		background: extra?.background,
+		logo: extra?.logo,
+		genres: extra?.genres,
+		releaseInfo: extra?.releaseInfo,
+		description: [
+			group.length === 1 && statusLine(entry.progress),
+			extra?.description,
+			group.length === 1 && entry.name
+		].filter(Boolean).join("\n\n"),
+		...entry.imdb && { imdb_id: entry.imdb }
+	};
+	if (type === "series") {
+		const listed = new Map((extra?.videos ?? []).map((v) => [v.season + ":" + v.episode, v]));
+		const base = Date.UTC(2e3, 0, 1);
+		const sources = /* @__PURE__ */ new Map();
+		for (const source of group) for (const ep of episodes(source)) {
+			const key = ep.season + ":" + ep.episode;
+			if ((sources.get(key)?.progress ?? -1) < (source.progress ?? 0)) sources.set(key, source);
+		}
+		meta.videos = episodes({ files: group.flatMap((e) => e.files) }).map((ep, i) => {
+			const key = ep.season + ":" + ep.episode;
+			const info = listed.get(key);
+			const source = sources.get(key);
+			const release = releaseFor?.(source);
+			const date = Date.parse(info?.released ?? "");
+			const fallback = release?.released ?? base + i * 864e5;
+			const thumbnail = info?.thumbnail || release?.thumbnail;
+			const overview = info?.overview || release?.overview;
+			return {
+				id: `${libraryId(source)}:${ep.season}:${ep.episode}`,
+				title: info?.title || info?.name || `Episode ${ep.episode}`,
+				...thumbnail && { thumbnail },
+				...overview && { overview },
+				season: ep.season,
+				episode: ep.episode,
+				released: new Date(Number.isFinite(date) ? date : fallback).toISOString()
+			};
+		});
+	}
+	if (meta.videos && !meta.description) meta.description = `${meta.videos.length} episodes at home`;
+	return meta;
+}
+function matchesSearch(meta, query) {
+	const norm = (x) => (x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+	const q = norm(query);
+	return Boolean(q) && (norm(meta.name).includes(q) || norm(meta.description).includes(q));
+}
+//#endregion
 //#region src/tags.ts
 const KEYS = {
 	hebits: "hebitsId",
@@ -11018,7 +11157,7 @@ var IdentityResolver = class {
 			this.log(`identity hebits ${entry.hash}: ${e.message}`);
 		}
 		if (!found.imdb && !entry.imdb) try {
-			const imdb = await this.cinemetaSearch(showName(entry.name));
+			const imdb = await this.cinemetaSearch(showName(entry.name), entry.files?.length ? kindOf({ files: entry.files }) : void 0);
 			if (imdb) found.imdb = imdb;
 		} catch (e) {
 			this.log(`identity cinemeta ${entry.hash}: ${e.message}`);
@@ -11038,98 +11177,6 @@ var IdentityResolver = class {
 		return item;
 	}
 };
-//#endregion
-//#region src/library.ts
-const RES_LABEL$1 = {
-	2160: "4K",
-	1080: "1080p",
-	720: "720p",
-	480: "SD"
-};
-const libraryId = (entry) => `hebits:h:${entry.hash}`;
-function parseHebitsId(id) {
-	let decoded;
-	try {
-		decoded = decodeURIComponent(id);
-	} catch {
-		return null;
-	}
-	const m = decoded.match(/^hebits:h:([0-9a-f]{40}|[0-9a-f]{64})(?::(\d+):(\d+))?$/i);
-	if (!m) return null;
-	const [, hash, season, episode] = m;
-	if (hash === void 0) return null;
-	return {
-		hash: hash.toLowerCase(),
-		season: season ? +season : void 0,
-		episode: episode ? +episode : void 0
-	};
-}
-function kindOf(entry) {
-	return videoFiles(entry.files).some((f) => episodeOf(f.path)) ? "series" : "movie";
-}
-function episodes(entry) {
-	const seen = /* @__PURE__ */ new Map();
-	for (const f of videoFiles(entry.files)) {
-		const ep = episodeOf(f.path);
-		const key = ep && `${ep.season}:${ep.episode}`;
-		if (key && !seen.has(key)) seen.set(key, ep);
-	}
-	return [...seen.values()].sort((a, b) => a.season - b.season || a.episode - b.episode);
-}
-function statusLine(progress) {
-	if (progress === void 0) return "";
-	return progress >= 1 ? "▶️ Ready at home" : `⏬ Downloading ${(progress * 100).toFixed(0)}%`;
-}
-function displayName(entry) {
-	const res = RES_LABEL$1[resolution(entry.name)];
-	return `${showName(entry.name)}${res ? ` (${res})` : ""}`;
-}
-function catalogMetas(entries, type, { posterUrl }) {
-	return entries.filter((e) => kindOf(e) === type).sort((a, b) => displayName(a).localeCompare(displayName(b))).map((e) => ({
-		id: libraryId(e),
-		type,
-		name: displayName(e),
-		poster: posterUrl(e),
-		posterShape: "poster",
-		description: [e.name, statusLine(e.progress)].filter(Boolean).join("\n")
-	}));
-}
-function metaFor(entry, { posterUrl, extra }) {
-	const type = kindOf(entry);
-	const meta = {
-		id: libraryId(entry),
-		type,
-		name: displayName(entry),
-		poster: posterUrl(entry),
-		posterShape: "poster",
-		background: extra?.background,
-		logo: extra?.logo,
-		genres: extra?.genres,
-		releaseInfo: extra?.releaseInfo,
-		description: [
-			statusLine(entry.progress),
-			extra?.description,
-			entry.name
-		].filter(Boolean).join("\n\n"),
-		...entry.imdb && { imdb_id: entry.imdb }
-	};
-	if (type === "series") {
-		const base = Date.UTC(2e3, 0, 1);
-		meta.videos = episodes(entry).map((ep, i) => ({
-			id: `${libraryId(entry)}:${ep.season}:${ep.episode}`,
-			title: `Episode ${ep.episode}`,
-			season: ep.season,
-			episode: ep.episode,
-			released: new Date(base + i * 864e5).toISOString()
-		}));
-	}
-	return meta;
-}
-function matchesSearch(meta, query) {
-	const norm = (x) => (x || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-	const q = norm(query);
-	return Boolean(q) && (norm(meta.name).includes(q) || norm(meta.description).includes(q));
-}
 const HIGH = 6;
 function focusPlan(qfiles, targetIndex) {
 	const target = qfiles.find((f) => f.index === targetIndex);
@@ -12004,7 +12051,8 @@ function makeAddon({ cfg, store, hebits, qbit, home, covers, daily, version, log
 		size: it.size,
 		files: it.fileCount,
 		cover: it.cover,
-		seeders: it.seeders
+		seeders: it.seeders,
+		uploadedAt: it.uploadedAt
 	});
 	const cachedItem = (hebitsId) => {
 		const hit = itemCache.get(hebitsId);
@@ -12241,16 +12289,17 @@ function makeAddon({ cfg, store, hebits, qbit, home, covers, daily, version, log
 		return first?.imdb_id || first?.id;
 	}
 	const cinemetaSearchCache = /* @__PURE__ */ new Map();
-	async function cinemetaSearch(name) {
-		if (cinemetaSearchCache.has(name)) return cinemetaSearchCache.get(name);
+	async function cinemetaSearch(name, mediaType) {
+		const key = `${mediaType ?? "any"}/${name}`;
+		if (cinemetaSearchCache.has(key)) return cinemetaSearchCache.get(key);
 		let imdb;
-		for (const type of ["series", "movie"]) {
+		for (const type of mediaType ? [mediaType] : ["series", "movie"]) {
 			const url = `${CINEMETA}/catalog/${type}/top/search=${encodeURIComponent(name)}.json`;
 			imdb = firstImdb(await doFetch(url, { signal: AbortSignal.timeout(1e4) }).then((r) => r.ok ? r.json() : Promise.resolve(null)).catch(() => null));
 			if (imdb?.startsWith("tt")) break;
 			imdb = void 0;
 		}
-		cinemetaSearchCache.set(name, imdb);
+		cinemetaSearchCache.set(key, imdb);
 		return imdb;
 	}
 	const posterUrl = (baseUrl) => (e) => e.imdb || e.hebitsId ? `${baseUrl}/poster/${e.hash}` : void 0;
@@ -12263,12 +12312,28 @@ function makeAddon({ cfg, store, hebits, qbit, home, covers, daily, version, log
 	async function handleMeta(rawId, baseUrl) {
 		const ref = parseHebitsId(rawId);
 		if (!ref) return null;
-		const entry = (await libraryEntries()).find((e) => e.hash === ref.hash);
+		const entries = await libraryEntries();
+		const entry = entries.find((e) => e.hash === ref.hash);
 		if (!entry) return null;
 		const extra = entry.imdb ? await cinemeta(kindOf(entry), entry.imdb) : void 0;
+		const group = kindOf(entry) === "series" ? seriesGroups(entries).find((row) => row.includes(entry)) : void 0;
+		const ids = group?.flatMap((e) => e.hebitsId ? [e.hebitsId] : []) ?? [];
+		if (ids.length && !ids.some((id) => cachedItem(id)?.uploadedAt)) await browse({ query: showName(entry.name) }).catch(() => []);
 		return metaFor(entry, {
 			posterUrl: posterUrl(baseUrl),
-			extra
+			extra,
+			group,
+			releaseFor: (source) => {
+				const id = source.hebitsId;
+				if (!id) return {};
+				const item = cachedItem(id);
+				const saved = store.torrent(id);
+				return {
+					thumbnail: covers.get(id) || saved?.cover ? `${baseUrl}/poster/${id}` : void 0,
+					overview: item?.title ?? saved?.name,
+					released: item?.uploadedAt?.getTime()
+				};
+			}
 		});
 	}
 	async function handleLibraryStream(type, rawId, baseUrl) {
@@ -12298,8 +12363,9 @@ function makeAddon({ cfg, store, hebits, qbit, home, covers, daily, version, log
 	}
 	async function handlePoster(res, ref) {
 		const entry = /^\d+$/.test(ref) ? void 0 : await home.byHash(ref.toLowerCase());
+		if (entry) await identity.resolve(entry).catch(() => entry);
 		const hebitsId = entry?.hebitsId || (/^\d+$/.test(ref) ? ref : void 0);
-		const cover = hebitsId ? covers.get(hebitsId) : void 0;
+		const cover = hebitsId ? covers.get(hebitsId) ?? store.torrent(hebitsId)?.cover : void 0;
 		if (cover) {
 			const r = await doFetch(cover, { signal: AbortSignal.timeout(15e3) }).catch(() => null);
 			if (r?.ok) {
