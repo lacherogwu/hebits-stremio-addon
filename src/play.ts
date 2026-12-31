@@ -60,6 +60,7 @@ export type EnsureTorrentFn = (hebitsId: string, meta: Partial<TorrentEntry>) =>
 
 // What the search cache (addon.ts's cachedItem) holds for a Hebits id, as read here.
 export interface CachedItem {
+  uploadedAt?: Date;
   title?: string;
   size?: number;
   files?: number;

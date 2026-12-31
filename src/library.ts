@@ -24,6 +24,8 @@ export interface ParsedHebitsId {
 
 // Cinemeta's meta for a known IMDb id - only the fields metaFor reads off it.
 export interface CinemetaExtra {
+  poster?: string;
+  videos?: (Episode & { title?: string; name?: string; overview?: string; thumbnail?: string; released?: string })[];
   background?: string;
   logo?: string;
   genres?: string[];
@@ -44,6 +46,8 @@ export interface CatalogMeta {
 }
 
 export interface VideoMeta {
+  overview?: string;
+  thumbnail?: string;
   id: string;
   title: string;
   season: number;
@@ -106,6 +110,34 @@ function displayName(entry: Pick<LibraryEntry, 'name'>): string {
   return `${showName(entry.name)}${res ? ` (${res})` : ''}`;
 }
 
+export function seriesGroups<T extends LibraryEntry>(entries: T[]): T[][] {
+  const groups = new Map<string, T[]>();
+  const titles = entries
+    .filter((e) => kindOf(e) === 'series')
+    .map((entry) => {
+      const title = showName(entry.name)
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim();
+      const year = entry.name.match(/\b(?:19|20)\d{2}\b/)?.[0] ?? '';
+      return { entry, key: title ? title + ':' + year : entry.hash };
+    });
+  // Attach untagged releases only when the title identifies a single known show.
+  const known = new Map<string, string | null>();
+  for (const { entry, key } of titles) {
+    if (entry.imdb) known.set(key, known.has(key) && known.get(key) !== entry.imdb ? null : entry.imdb);
+  }
+  for (const { entry, key } of titles) {
+    const id = entry.imdb || known.get(key) || key;
+    const group = groups.get(id) ?? [];
+    group.push(entry);
+    groups.set(id, group);
+  }
+  return [...groups.values()].map((group) =>
+    group.sort((a, b) => Number(Boolean(b.imdb)) - Number(Boolean(a.imdb)) || a.hash.localeCompare(b.hash)),
+  );
+}
+
 // Generic over the entry so a caller's richer entry (home.ts's HomeEntry carries the
 // hebitsId that addon.ts's posterUrl reads) reaches its own callback with its own type -
 // the same shape IdentityResolver.resolve uses.
@@ -114,8 +146,13 @@ export function catalogMetas<T extends LibraryEntry>(
   type: string,
   { posterUrl }: { posterUrl: (e: T) => string | undefined },
 ): CatalogMeta[] {
-  return entries
-    .filter((e) => kindOf(e) === type)
+  const rows = type === 'series' ? seriesGroups(entries) : entries.filter((e) => kindOf(e) === type).map((e) => [e]);
+  return rows
+    .map((group) => {
+      const e = group[0]!;
+      if (group.length === 1) return e;
+      return { ...e, name: showName(e.name), progress: undefined };
+    })
     .sort((a, b) => displayName(a).localeCompare(displayName(b)))
     .map((e) => ({
       id: libraryId(e),
@@ -130,33 +167,66 @@ export function catalogMetas<T extends LibraryEntry>(
 // `extra` is Cinemeta's meta for the IMDb id when known (description, background, ...).
 export function metaFor<T extends LibraryEntry>(
   entry: T,
-  { posterUrl, extra }: { posterUrl: (e: T) => string | undefined; extra?: CinemetaExtra },
+  {
+    posterUrl,
+    extra,
+    group = [entry],
+    releaseFor,
+  }: {
+    releaseFor?: (source: T) => { thumbnail?: string; overview?: string; released?: number };
+    group?: T[];
+    posterUrl: (e: T) => string | undefined;
+    extra?: CinemetaExtra;
+  },
 ): FullMeta {
   const type = kindOf(entry);
   const meta: FullMeta = {
     id: libraryId(entry),
     type,
-    name: displayName(entry),
-    poster: posterUrl(entry),
+    name: group.length > 1 ? showName(entry.name) : displayName(entry),
+    poster: posterUrl(entry) ?? extra?.poster,
     posterShape: 'poster',
     background: extra?.background,
     logo: extra?.logo,
     genres: extra?.genres,
     releaseInfo: extra?.releaseInfo,
-    description: [statusLine(entry.progress), extra?.description, entry.name].filter(Boolean).join('\n\n'),
+    description: [group.length === 1 && statusLine(entry.progress), extra?.description, group.length === 1 && entry.name]
+      .filter(Boolean)
+      .join('\n\n'),
     ...(entry.imdb && { imdb_id: entry.imdb }),
   };
   if (type === 'series') {
-    // Fixed past dates keep every episode "released"; order comes from season/episode.
+    const listed = new Map((extra?.videos ?? []).map((v) => [v.season + ':' + v.episode, v]));
+    // Fall back to past dates for episodes without a valid air date.
     const base = Date.UTC(2000, 0, 1);
-    meta.videos = episodes(entry).map((ep, i) => ({
-      id: `${libraryId(entry)}:${ep.season}:${ep.episode}`,
-      title: `Episode ${ep.episode}`,
-      season: ep.season,
-      episode: ep.episode,
-      released: new Date(base + i * 864e5).toISOString(),
-    }));
+    const sources = new Map<string, T>();
+    for (const source of group) {
+      for (const ep of episodes(source)) {
+        const key = ep.season + ':' + ep.episode;
+        if ((sources.get(key)?.progress ?? -1) < (source.progress ?? 0)) sources.set(key, source);
+      }
+    }
+    meta.videos = episodes({ files: group.flatMap((e) => e.files) }).map((ep, i) => {
+      const key = ep.season + ':' + ep.episode;
+      const info = listed.get(key);
+      const source = sources.get(key)!;
+      const release = releaseFor?.(source);
+      const date = Date.parse(info?.released ?? '');
+      const fallback = release?.released ?? base + i * 864e5;
+      const thumbnail = info?.thumbnail || release?.thumbnail;
+      const overview = info?.overview || release?.overview;
+      return {
+        id: `${libraryId(source)}:${ep.season}:${ep.episode}`,
+        title: info?.title || info?.name || `Episode ${ep.episode}`,
+        ...(thumbnail && { thumbnail }),
+        ...(overview && { overview }),
+        season: ep.season,
+        episode: ep.episode,
+        released: new Date(Number.isFinite(date) ? date : fallback).toISOString(),
+      };
+    });
   }
+  if (meta.videos && !meta.description) meta.description = `${meta.videos.length} episodes at home`;
   return meta;
 }
 

@@ -1,5 +1,15 @@
 import { expect, test } from 'vitest';
-import { catalogMetas, episodes, kindOf, type LibraryEntry, libraryId, matchesSearch, metaFor, parseHebitsId } from '../src/library';
+import {
+  catalogMetas,
+  episodes,
+  kindOf,
+  type LibraryEntry,
+  libraryId,
+  matchesSearch,
+  metaFor,
+  parseHebitsId,
+  seriesGroups,
+} from '../src/library';
 import { pickFile } from '../src/parse';
 
 const galis: LibraryEntry = {
@@ -113,4 +123,23 @@ test('search matches display and release names loosely', () => {
   expect(m && matchesSearch(m, 'GALIS complete')).toBe(true);
   expect(m && matchesSearch(m, 'thrones')).toBe(false);
   expect(m && matchesSearch(m, '  ')).toBe(false);
+});
+
+test('separate releases share a card and retain playable episode hashes', () => {
+  const next = {
+    ...galis,
+    imdb: undefined,
+    hash: 'a'.repeat(40),
+    name: 'Galis.S02E04.1080p',
+    files: [{ path: 'Galis.S02E04.mkv', length: 300000000 }],
+  };
+  const entries = [next, galis, movie];
+  expect(catalogMetas(entries, 'series', opts).map((m) => m.name)).toEqual(['Galis']);
+  const group = seriesGroups(entries)[0]!;
+  expect(metaFor(galis, { ...opts, group }).videos?.map((v) => v.id)).toEqual([
+    libraryId(galis) + ':1:1',
+    libraryId(galis) + ':1:2',
+    libraryId(next) + ':2:4',
+    libraryId(galis) + ':3:13',
+  ]);
 });
